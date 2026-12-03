@@ -3,6 +3,7 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "Model.js" as Model
 
@@ -38,17 +39,17 @@ Panel {
   property int currentTab: 0
 
   readonly property string fontFamily: Style.font.family
-  readonly property color themeAccent: Color.accent
-  readonly property color fg: Color.popups.text || Color.foreground
+  readonly property color themeAccent: Commons.Color.accent
+  readonly property color fg: Commons.Color.popups.text || Commons.Color.foreground
   readonly property color dimFg: Qt.rgba(fg.r, fg.g, fg.b, 0.72)
   readonly property color cardBg: Util.alpha(fg, 0.04)
-  readonly property color cardBorder: Util.alpha(Color.popups.border || themeAccent, 0.12)
+  readonly property color cardBorder: Util.alpha(Commons.Color.popups.border || themeAccent, 0.12)
 
   property var themePalette: ({})
 
   FileView {
     id: themeColorsFile
-    path: Color.currentThemePath + "/colors.toml"
+    path: Commons.Color.currentThemePath + "/colors.toml"
     watchChanges: true
     printErrors: false
     onLoaded: root.parseThemeColors(text())
@@ -56,7 +57,7 @@ Panel {
   }
 
   Connections {
-    target: Color
+    target: Commons.Color
     function onAccentChanged() { themeColorsFile.reload() }
   }
 
@@ -93,7 +94,7 @@ Panel {
     if (p.yellow && p.yellow.toLowerCase() !== fgStr) return p.yellow;
     if (p.bright_yellow) return p.bright_yellow;
     if (p.magenta && p.magenta.toLowerCase() !== fgStr) return p.magenta;
-    if (Color.urgent) return Color.urgent;
+    if (Commons.Color.urgent) return Commons.Color.urgent;
     return root.themeAccent;
   }
 
@@ -398,7 +399,7 @@ Panel {
                 Text {
                   textFormat: Text.PlainText
                   text: "!"
-                  color: Color.urgent
+                  color: Commons.Color.urgent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   font.bold: true
@@ -408,7 +409,7 @@ Panel {
                   text: root.errorType === "not_installed"
                     ? "bandwhich is not installed"
                     : "Packet capture permission needed"
-                  color: Color.urgent
+                  color: Commons.Color.urgent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
                   font.bold: true

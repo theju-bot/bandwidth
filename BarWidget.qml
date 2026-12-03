@@ -2,11 +2,11 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
-import qs.Ui
+import qs.Ui as Ui
 import "Model.js" as Model
 
 // Bandwidth Usage: Bar widget and host for the panel
-BarWidget {
+Ui.BarWidget {
   id: root
   moduleName: "theju-bot.bandwidth"
 
@@ -34,6 +34,21 @@ BarWidget {
     }
   }
 
+  readonly property var verticalLines: {
+    if (root.status === "error") return [root.markGlyph, "!"]
+    var raw = root.displayMode === 1
+      ? Model.formatSpeed(root.currentDownBps)
+      : (root.displayMode === 2
+          ? Model.formatSpeed(root.currentUpBps)
+          : Model.formatBytes(root.todayTotal, 2))
+    var parts = String(raw || "").split(" ")
+    var num = parts[0] || "0"
+    var unit = parts[1] || ""
+    if (root.displayMode === 1) return [root.markGlyph, "↓" + num, unit]
+    if (root.displayMode === 2) return [root.markGlyph, "↑" + num, unit]
+    return unit ? [root.markGlyph, num, unit] : [root.markGlyph, num]
+  }
+
   // Panel routing contract
   readonly property bool opened: panel ? panel.opened === true : false
   readonly property bool popoutSwitchClosing: panel ? panel.popoutSwitchClosing === true : false
@@ -53,7 +68,7 @@ BarWidget {
     if ("hostWidget" in target) target.hostWidget = root
   }
 
-  implicitWidth: button.implicitWidth
+  implicitWidth: root.vertical ? root.barSize : button.implicitWidth
   implicitHeight: button.implicitHeight
 
   onBarChanged: injectPanel()
@@ -90,13 +105,16 @@ BarWidget {
     function refresh(): void { root.refresh() }
   }
 
-  WidgetButton {
+  Ui.WidgetButton {
     id: button
     anchors.fill: parent
     bar: root.bar
-    text: root.pillText
+    text: root.vertical ? "" : root.pillText
+    labelVisible: !root.vertical
+    fixedWidth: root.vertical ? root.barSize : -1
+    fixedHeight: root.vertical ? root.verticalLines.length * Style.bar.iconSlot : -1
     horizontalMargin: 6
-    hasVisualContent: text !== ""
+    hasVisualContent: root.vertical ? root.verticalLines.length > 0 : text !== ""
     tooltipText: panel && panel.status === "error"
       ? (panel.errorMessage || (panel.errorType === "not_installed" ? "bandwhich is not installed (sudo pacman -S bandwhich)" : "bandwhich permission required"))
       : (root.displayMode === 0 ? "Total Today: " + Model.formatBytes(root.todayTotal, 2)
@@ -111,6 +129,28 @@ BarWidget {
         root.displayMode = (root.displayMode + 1) % 3
       } else {
         root.togglePanel()
+      }
+    }
+
+    Column {
+      visible: root.vertical
+      anchors.fill: parent
+
+      Repeater {
+        model: root.verticalLines
+
+        Ui.OpticalGlyph {
+          required property string modelData
+          width: button.width
+          height: Style.bar.iconSlot
+          text: modelData
+          fontFamily: button.fontFamily
+          fontSize: modelData.length > 4
+            ? button.fontSize * 0.68
+            : (modelData.length > 3 ? button.fontSize * 0.78 : button.fontSize)
+          paintedSize: modelData === root.markGlyph ? Style.bar.iconSize : 0
+          color: button.foreground
+        }
       }
     }
   }

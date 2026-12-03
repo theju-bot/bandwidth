@@ -71,6 +71,34 @@ def get_hardware_bytes():
         pass
     return rx, tx
 
+def get_active_interfaces():
+    active = set()
+    try:
+        for entry in Path("/sys/class/net").iterdir():
+            name = entry.name
+            if name.startswith(("veth", "docker", "br-", "virbr")):
+                continue
+            try:
+                flags = int((entry / "flags").read_text().strip(), 16)
+                if not (flags & 0x1):  # IFF_UP
+                    continue
+                oper = (entry / "operstate").read_text().strip()
+                if oper == "up":
+                    active.add(name)
+                elif oper == "unknown":
+                    carrier = ""
+                    try:
+                        carrier = (entry / "carrier").read_text().strip()
+                    except OSError:
+                        pass
+                    if (flags & 0x40) or carrier == "1":
+                        active.add(name)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    return frozenset(active)
+
 def get_local_hosts():
     hosts = {"localhost", "127.0.0.1", "::1", "0.0.0.0", "::"}
     try:
@@ -107,11 +135,11 @@ def refresh_local_hosts(force=False):
 def is_local_address(addr):
     if not addr:
         return True
-    a = addr.lower().rstrip(".")
+    a = addr.strip("[]").lower().rstrip(".")
     hosts = refresh_local_hosts()
     if a in hosts or f"{a}." in hosts:
         return True
-    if a.startswith("127.") or a.startswith("::ffff:127."):
+    if a.startswith(("127.", "::ffff:127.", "fe80:")):
         return True
     return False
 
@@ -317,6 +345,9 @@ def run_daemon():
 
     err_log = STATE_DIR / "bandwhich_err.log"
     while True:
+        refresh_local_hosts(force=True)
+        active_ifaces = set(get_active_interfaces())
+        restart_for_ifaces = False
         try:
             err_f = open(err_log, "w", encoding="utf-8")
             proc = subprocess.Popen(
@@ -343,6 +374,12 @@ def run_daemon():
             line_str = line.strip()
             if line_str.startswith("Refreshing:"):
                 # End of a 1-second sample tick
+                curr_ifaces = set(get_active_interfaces())
+                if curr_ifaces - active_ifaces:
+                    # A network interface came up after bandwhich started (e.g. Wi-Fi
+                    # connected post-login); restart bandwhich so it captures on it.
+                    restart_for_ifaces = True
+                active_ifaces &= curr_ifaces
                 now = time.time()
                 curr_hw_rx, curr_hw_tx = get_hardware_bytes()
                 dt = max(0.1, now - prev_hw_time)
@@ -485,6 +522,8 @@ def run_daemon():
                 state["last_tick_time"] = now
 
                 save_state(state)
+                if restart_for_ifaces:
+                    break
                 continue
 
             tick_lines.append(line_str)
@@ -520,7 +559,7 @@ def run_daemon():
             state["error"] = "Insufficient permissions. Run: sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /usr/bin/bandwhich (on multi-user systems, restrict with chmod 750)"
             save_state(state)
 
-        time.sleep(2)
+        time.sleep(0.1 if restart_for_ifaces else 2)
 
 def run_status():
     ok, err_type, err_msg = check_bandwhich(probe=False)
@@ -628,7 +667,14 @@ def run_self_check():
     assert normalize_app_name("<UNKNOWN>") == "<UNKNOWN>"
     assert is_local_address("127.0.0.1") is True
     assert is_local_address("localhost") is True
+    assert is_local_address("[::1]") is True
+    assert is_local_address("[fe80::1]") is True
     assert is_local_address("8.8.8.8") is False
+    assert is_local_address("[2404:6800:4003:c00::64]") is False
+
+    active_ifaces = get_active_interfaces()
+    assert isinstance(active_ifaces, frozenset)
+    assert "lo" in active_ifaces
 
     rx, tx = get_hardware_bytes()
     assert isinstance(rx, int) and rx >= 0
@@ -655,13 +701,25 @@ def run_self_check():
     assert iface == "lo" and lport == "41567" and rport == "35334"
     assert normalize_app_name(app) == "antigravity"
 
-    line2 = 'connection: <12345> <lo>:443 => 10.131.68.123:41567 (tcp) up/down Bps: 0/5000 process: "v2raya_core"'
+    local_ip = next(iter(refresh_local_hosts() & {"127.0.0.1"}), "127.0.0.1")
+    for candidate in refresh_local_hosts():
+        if "." in candidate and not candidate.startswith(("127.", "0.")):
+            local_ip = candidate
+            break
+    line2 = f'connection: <12345> <lo>:443 => {local_ip}:41567 (tcp) up/down Bps: 0/5000 process: "v2raya_core"'
     m2 = CONN_REGEX.match(line2)
     assert m2 is not None
     iface2, lport2, rhost2, rport2, proto2, u2, d2, app2 = m2.groups()
     assert app2.lower() in PROXY_DAEMONS
     assert is_local_address(rhost2) is True
     assert rport2 == "41567"
+
+    line3 = 'connection: <12345> <wlp3s0>:51234 => 142.251.155.4:443 (tcp) up/down Bps: 1200/45000 process: "zen-bin"'
+    m3 = CONN_REGEX.match(line3)
+    assert m3 is not None
+    iface3, lport3, rhost3, rport3, proto3, u3, d3, app3 = m3.groups()
+    assert iface3 == "wlp3s0" and app3 == "zen-bin"
+    assert not is_local_address(rhost3)
     print("All collector self-checks passed successfully.")
 
 if __name__ == "__main__":
