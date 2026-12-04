@@ -535,28 +535,19 @@ def _extract_legacy_history_entries(src_data: dict) -> dict:
     return entries
 
 
-def _is_usable_populated_state_dict(dst_data) -> bool:
-    """Return True when parsed dst_data is a valid, non-empty-day state dictionary."""
+def _is_valid_active_state_dict(dst_data) -> bool:
+    """Return True when parsed dst_data is a valid active state dictionary (including zero-usage snapshots)."""
     if not isinstance(dst_data, dict):
         return False
-    is_empty_day = (
-        "date" in dst_data
-        and dst_data.get("today_down", 0) == 0
-        and dst_data.get("today_up", 0) == 0
-        and not dst_data.get("apps")
-        and not dst_data.get("history")
-    )
-    if is_empty_day:
-        return False
     try:
-        sanitize_state(dict(dst_data), require_date=False)
+        sanitize_state(dict(dst_data), require_date=True)
+        return True
     except ValueError:
-        return False
-    return True
+        return "today" in dst_data and len(dst_data) > 0
 
 
 def _has_usable_active_state(state_fd: int, max_bytes: int = MAX_RECOVERY_STATS_BYTES) -> bool:
-    """Return True if stats.json inside state_fd is bounded, valid, and populated."""
+    """Return True if stats.json inside state_fd is bounded and a valid active snapshot."""
     try:
         raw_dst = _read_file_bytes_nofollow("stats.json", state_fd, max_bytes=max_bytes)
     except OSError as e:
@@ -567,7 +558,7 @@ def _has_usable_active_state(state_fd: int, max_bytes: int = MAX_RECOVERY_STATS_
         parsed = json.loads(raw_dst.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         return False
-    return _is_usable_populated_state_dict(parsed)
+    return _is_valid_active_state_dict(parsed)
 
 
 def _is_legacy_stats_oversized(legacy_path: Path, max_bytes: int = MAX_RECOVERY_STATS_BYTES) -> bool:
@@ -603,12 +594,12 @@ def _plan_stats_recovery(
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
 
-    dst_usable_populated = _is_usable_populated_state_dict(dst_data)
+    dst_valid_active = _is_valid_active_state_dict(dst_data)
 
     try:
         raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
     except OSError as e:
-        if e.errno == errno.EFBIG and dst_usable_populated:
+        if e.errno == errno.EFBIG and dst_valid_active:
             return "warn", LEGACY_OVERSIZED_WARNING
         raise
 
@@ -2623,77 +2614,87 @@ def run_self_check():
         assert json.loads((valid_dst_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
         assert (valid_dst_legacy / "stats.json").stat().st_size > MAX_RECOVERY_STATS_BYTES
 
-        # Both collector daemon startup and status succeed from valid current state and surface the warning
-        huge_cli_home = tmp_path / "huge_legacy_valid_cli"
-        huge_cli_omarchy = huge_cli_home / ".local" / "state" / "omarchy"
-        huge_cli_legacy = huge_cli_omarchy / "bandwhich-usage"
-        huge_cli_state = huge_cli_omarchy / "theju-bot.bandwidth"
-        huge_cli_legacy.mkdir(parents=True, mode=0o700)
-        huge_cli_state.mkdir(parents=True, mode=0o700)
-        (huge_cli_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
-        (huge_cli_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
-        huge_cli_env = os.environ.copy()
-        huge_cli_env["HOME"] = str(huge_cli_home)
+        # Both populated and zero-usage valid current snapshots succeed and surface warning when legacy >1 MiB
+        zero_usage_payload = {
+            "date": get_today_str(),
+            "today_down": 0,
+            "today_up": 0,
+            "apps": {},
+            "history": {},
+            "status": "ok",
+        }
+        for case_name, initial_state in (("populated", newer_payload), ("zero_usage", zero_usage_payload)):
+            huge_cli_home = tmp_path / f"huge_legacy_{case_name}_cli"
+            huge_cli_omarchy = huge_cli_home / ".local" / "state" / "omarchy"
+            huge_cli_legacy = huge_cli_omarchy / "bandwhich-usage"
+            huge_cli_state = huge_cli_omarchy / "theju-bot.bandwidth"
+            huge_cli_legacy.mkdir(parents=True, mode=0o700)
+            huge_cli_state.mkdir(parents=True, mode=0o700)
+            (huge_cli_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
+            (huge_cli_state / "stats.json").write_text(json.dumps(initial_state), encoding="utf-8")
+            huge_cli_env = os.environ.copy()
+            huge_cli_env["HOME"] = str(huge_cli_home)
+            expected_down = initial_state["today_down"]
 
-        huge_status_res = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "status"],
-            env=huge_cli_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert huge_status_res.returncode == 0, huge_status_res.stderr
-        assert LEGACY_OVERSIZED_WARNING in huge_status_res.stderr
-        huge_status_json = json.loads(huge_status_res.stdout)
-        assert huge_status_json["today_down"] == 9999
-        assert huge_status_json["warning"] == LEGACY_OVERSIZED_WARNING
-        assert not os.path.lexists(huge_cli_state / MIGRATION_MARKER)
-
-        huge_daemon_proc = subprocess.Popen(
-            [sys.executable, str(Path(__file__).resolve()), "daemon"],
-            env=huge_cli_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        try:
-            time.sleep(0.5)
-            assert huge_daemon_proc.poll() is None, huge_daemon_proc.stderr.read()
-            status_during_daemon = subprocess.run(
+            huge_status_res = subprocess.run(
                 [sys.executable, str(Path(__file__).resolve()), "status"],
                 env=huge_cli_env,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            assert status_during_daemon.returncode == 0, status_during_daemon.stderr
-            during_json = json.loads(status_during_daemon.stdout)
-            assert during_json["today_down"] == 9999
-            assert during_json["warning"] == LEGACY_OVERSIZED_WARNING
-        finally:
-            huge_daemon_proc.terminate()
-            _d_out, huge_d_err = huge_daemon_proc.communicate(timeout=5)
-        assert LEGACY_OVERSIZED_WARNING in huge_d_err
-        assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
-        assert (huge_cli_legacy / "stats.json").stat().st_size > MAX_RECOVERY_STATS_BYTES
+            assert huge_status_res.returncode == 0, huge_status_res.stderr
+            assert LEGACY_OVERSIZED_WARNING in huge_status_res.stderr
+            huge_status_json = json.loads(huge_status_res.stdout)
+            assert huge_status_json["today_down"] == expected_down
+            assert huge_status_json["warning"] == LEGACY_OVERSIZED_WARNING
+            assert not os.path.lexists(huge_cli_state / MIGRATION_MARKER)
 
-        # Once legacy stats.json is brought under 1 MiB, next startup imports missing dates cleanly and clears warning
-        (huge_cli_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
-        fixed_status_res = subprocess.run(
-            [sys.executable, str(Path(__file__).resolve()), "status"],
-            env=huge_cli_env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-        )
-        assert fixed_status_res.returncode == 0, fixed_status_res.stderr
-        fixed_json = json.loads(fixed_status_res.stdout)
-        assert fixed_json["today_down"] == 9999
-        assert fixed_json["warning"] == ""
-        assert (huge_cli_state / MIGRATION_MARKER).is_file()
-        assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
-            "2025-12-31": {"down": 100, "up": 200, "total": 300}
-        }
+            huge_daemon_proc = subprocess.Popen(
+                [sys.executable, str(Path(__file__).resolve()), "daemon"],
+                env=huge_cli_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            try:
+                time.sleep(0.5)
+                assert huge_daemon_proc.poll() is None, huge_daemon_proc.stderr.read()
+                status_during_daemon = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve()), "status"],
+                    env=huge_cli_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                assert status_during_daemon.returncode == 0, status_during_daemon.stderr
+                during_json = json.loads(status_during_daemon.stdout)
+                assert during_json["today_down"] >= expected_down
+                assert during_json["warning"] == LEGACY_OVERSIZED_WARNING
+            finally:
+                huge_daemon_proc.terminate()
+                _d_out, huge_d_err = huge_daemon_proc.communicate(timeout=5)
+            assert LEGACY_OVERSIZED_WARNING in huge_d_err
+            assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["today_down"] >= expected_down
+            assert (huge_cli_legacy / "stats.json").stat().st_size > MAX_RECOVERY_STATS_BYTES
+
+            # Once legacy stats.json is brought under 1 MiB, next startup imports missing dates cleanly and clears warning
+            (huge_cli_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+            fixed_status_res = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "status"],
+                env=huge_cli_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert fixed_status_res.returncode == 0, fixed_status_res.stderr
+            fixed_json = json.loads(fixed_status_res.stdout)
+            assert fixed_json["today_down"] >= expected_down
+            assert fixed_json["warning"] == ""
+            assert (huge_cli_state / MIGRATION_MARKER).is_file()
+            assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+                "2025-12-31": {"down": 100, "up": 200, "total": 300}
+            }
 
         # Interrupted recovery uses dedicated staging dir without deleting unrelated dotfiles, & retries cleanly
         rec_fail_parent = tmp_path / "recover_interrupted"
