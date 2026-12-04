@@ -33,6 +33,10 @@ TRUSTED_BANDWHICH_PATHS = (
 )
 MAX_ERR_LOG_BYTES = 65536
 MAX_RECOVERY_STATS_BYTES = 1024 * 1024
+LEGACY_OVERSIZED_WARNING = (
+    "Legacy history could not be imported because legacy stats.json exceeds the "
+    "1 MiB recovery size limit; existing state and legacy files were preserved."
+)
 
 try:
     _LIBC = ctypes.CDLL("libc.so.6")
@@ -308,7 +312,7 @@ def _has_migration_marker(root_fd: int) -> bool:
     return True
 
 
-def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int):
+def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip_stats: bool = False):
     """Copy legacy_path into a private 0o700 staging dir and verify all expected entries."""
     src_root_fd = None
     dst_root_fd = None
@@ -325,7 +329,8 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int):
                 raise OSError(errno.ELOOP, "Refusing symlinked legacy stats.json", os.fspath(legacy_path / "stats.json"))
             if not stat.S_ISREG(st_stats.st_mode):
                 raise OSError(errno.EINVAL, "Legacy stats.json is not a regular file", os.fspath(legacy_path / "stats.json"))
-            legacy_has_stats = True
+            if not skip_stats:
+                legacy_has_stats = True
         except FileNotFoundError:
             pass
 
@@ -349,6 +354,8 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int):
                 with os.scandir(cur_src_fd) as entries:
                     for entry in entries:
                         if entry.name in ("", ".", "..", MIGRATION_MARKER):
+                            continue
+                        if skip_stats and rel_parts == () and entry.name == "stats.json":
                             continue
                         if entry.is_symlink():
                             if rel_parts == () and entry.name == "stats.json":
@@ -528,14 +535,65 @@ def _extract_legacy_history_entries(src_data: dict) -> dict:
     return entries
 
 
+def _is_usable_populated_state_dict(dst_data) -> bool:
+    """Return True when parsed dst_data is a valid, non-empty-day state dictionary."""
+    if not isinstance(dst_data, dict):
+        return False
+    is_empty_day = (
+        "date" in dst_data
+        and dst_data.get("today_down", 0) == 0
+        and dst_data.get("today_up", 0) == 0
+        and not dst_data.get("apps")
+        and not dst_data.get("history")
+    )
+    if is_empty_day:
+        return False
+    try:
+        sanitize_state(dict(dst_data), require_date=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _has_usable_active_state(state_fd: int, max_bytes: int = MAX_RECOVERY_STATS_BYTES) -> bool:
+    """Return True if stats.json inside state_fd is bounded, valid, and populated."""
+    try:
+        raw_dst = _read_file_bytes_nofollow("stats.json", state_fd, max_bytes=max_bytes)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.EFBIG):
+            return False
+        raise
+    try:
+        parsed = json.loads(raw_dst.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    return _is_usable_populated_state_dict(parsed)
+
+
+def _is_legacy_stats_oversized(legacy_path: Path, max_bytes: int = MAX_RECOVERY_STATS_BYTES) -> bool:
+    """Return True if legacy_path/stats.json is a regular file larger than max_bytes."""
+    leg_fd = _open_dir_nofollow(legacy_path)
+    try:
+        try:
+            st_stats = os.lstat("stats.json", dir_fd=leg_fd)
+        except FileNotFoundError:
+            return False
+        if stat.S_ISLNK(st_stats.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlinked legacy stats.json", os.fspath(legacy_path / "stats.json"))
+        if not stat.S_ISREG(st_stats.st_mode):
+            raise OSError(errno.EINVAL, "Legacy stats.json is not a regular file", os.fspath(legacy_path / "stats.json"))
+        return st_stats.st_size > max_bytes
+    finally:
+        os.close(leg_fd)
+
+
 def _plan_stats_recovery(
     dst_parent_fd: int,
     staged_parent_fd: int,
     max_bytes: int = MAX_RECOVERY_STATS_BYTES,
 ):
-    """Decide stats.json recovery: ('replace', None), ('merge', merged_dict), or (None, None)."""
+    """Decide stats.json recovery: ('replace', None), ('merge', merged_dict), ('warn', msg), or (None, None)."""
     raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd, max_bytes=max_bytes)
-    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
 
     dst_data = None
     try:
@@ -544,6 +602,15 @@ def _plan_stats_recovery(
             dst_data = parsed_dst
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
+
+    dst_usable_populated = _is_usable_populated_state_dict(dst_data)
+
+    try:
+        raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
+    except OSError as e:
+        if e.errno == errno.EFBIG and dst_usable_populated:
+            return "warn", LEGACY_OVERSIZED_WARNING
+        raise
 
     try:
         src_data = json.loads(raw_src.decode("utf-8"))
@@ -649,15 +716,17 @@ def _recover_existing_state_locked(
 ):
     """Recover missing legacy state from dedicated staging_path, coordinated with daemon.lock and .stats.lock."""
     if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
-        return
+        return None
 
     state_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
     staging_path = None
     own_daemon_lock_fd = None
+    recovery_warning = None
     try:
         if _has_migration_marker(state_fd):
-            return
+            return None
 
+        oversized_src_stats = _is_legacy_stats_oversized(legacy_path)
         if _held_daemon_lock_fd is not None:
             st_link = os.lstat("daemon.lock", dir_fd=state_fd)
             if stat.S_ISLNK(st_link.st_mode):
@@ -670,10 +739,32 @@ def _recover_existing_state_locked(
         else:
             own_daemon_lock_fd = _try_acquire_daemon_lock_nonblocking(state_fd)
             if own_daemon_lock_fd is None:
-                # Defer recovery while an active collector holds daemon.lock so it cannot clobber recovered state.
-                return
+                # Defer recovery while an active collector holds daemon.lock, while still reporting oversized legacy stats.
+                if oversized_src_stats:
+                    wlock_fd = _open_state_writer_lock(state_fd)
+                    try:
+                        if _has_usable_active_state(state_fd):
+                            return LEGACY_OVERSIZED_WARNING
+                    finally:
+                        os.close(wlock_fd)
+                return None
 
-        staging_path, expected_dirs, expected_files = _stage_legacy_tree(legacy_path, state_path, parent_fd)
+        skip_oversized_stats = False
+        if oversized_src_stats:
+            wlock_fd = _open_state_writer_lock(state_fd)
+            try:
+                if _has_usable_active_state(state_fd):
+                    skip_oversized_stats = True
+                    recovery_warning = LEGACY_OVERSIZED_WARNING
+            finally:
+                os.close(wlock_fd)
+
+        staging_path, expected_dirs, expected_files = _stage_legacy_tree(
+            legacy_path,
+            state_path,
+            parent_fd,
+            skip_stats=skip_oversized_stats,
+        )
 
         if _post_stage_hook is not None:
             _post_stage_hook(staging_path, state_path)
@@ -702,13 +793,15 @@ def _recover_existing_state_locked(
                                 if not stat.S_ISREG(st_existing.st_mode):
                                     raise OSError(errno.EINVAL, "State entry is not a regular file", fname)
                                 if rel_parts == ("stats.json",):
-                                    plan_kind, merged_payload = _plan_stats_recovery(dst_pfd, src_pfd)
+                                    plan_kind, plan_payload = _plan_stats_recovery(dst_pfd, src_pfd)
                                     if plan_kind == "replace":
                                         action = "replace"
                                     elif plan_kind == "merge":
                                         src_name = f".stats.json.merged.{os.getpid()}.{secrets.token_hex(6)}"
-                                        expected_size = _write_staged_json(src_pfd, src_name, merged_payload)
+                                        expected_size = _write_staged_json(src_pfd, src_name, plan_payload)
                                         action = "replace"
+                                    elif plan_kind == "warn":
+                                        recovery_warning = plan_payload
                                     if action == "replace":
                                         expected_dst_id = (
                                             st_existing.st_dev,
@@ -765,14 +858,17 @@ def _recover_existing_state_locked(
                             cur_id = (st_cur.st_dev, st_cur.st_ino, st_cur.st_mtime_ns, st_cur.st_size)
                             publish_name = src_name
                             if cur_id != expected_dst_id:
-                                fresh_kind, fresh_merged = _plan_stats_recovery(dst_pfd, src_pfd)
+                                fresh_kind, fresh_payload = _plan_stats_recovery(dst_pfd, src_pfd)
                                 if fresh_kind is None:
+                                    continue
+                                if fresh_kind == "warn":
+                                    recovery_warning = fresh_payload
                                     continue
                                 if fresh_kind == "replace":
                                     publish_name = fname
                                 else:
                                     publish_name = f".stats.json.merged.{os.getpid()}.{secrets.token_hex(6)}"
-                                    _write_staged_json(src_pfd, publish_name, fresh_merged)
+                                    _write_staged_json(src_pfd, publish_name, fresh_payload)
                             os.replace(publish_name, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
                         os.fsync(dst_pfd)
                     finally:
@@ -784,7 +880,9 @@ def _recover_existing_state_locked(
             os.close(writer_lock_fd)
 
         enforce_private_permissions(state_path)
-        _write_migration_marker(state_fd)
+        if recovery_warning is None:
+            _write_migration_marker(state_fd)
+        return recovery_warning
     finally:
         if own_daemon_lock_fd is not None:
             try:
@@ -868,7 +966,7 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
             st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
             if stat.S_ISLNK(st_dest.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
-            _recover_existing_state_locked(
+            return _recover_existing_state_locked(
                 legacy_path,
                 state_path,
                 parent_fd,
@@ -881,6 +979,7 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
                 parent_fd,
                 _post_stage_hook=_post_stage_hook,
             )
+            return None
     finally:
         if lock_fd is not None:
             try:
@@ -911,7 +1010,7 @@ def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None, _he
             if stat.S_ISLNK(st_dest.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
             enforce_private_permissions(state_path)
-            _recover_existing_state_locked(
+            return _recover_existing_state_locked(
                 legacy_path,
                 state_path,
                 parent_fd,
@@ -925,6 +1024,7 @@ def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None, _he
                 parent_fd,
                 _post_stage_hook=_post_stage_hook,
             )
+            return None
     finally:
         if lock_fd is not None:
             try:
@@ -1548,11 +1648,13 @@ def _reap_process(proc, wait_for_exit: bool = False):
 
 def run_daemon():
     try:
-        init_state_dir(STATE_DIR, LEGACY_DIR)
+        recovery_warning = init_state_dir(STATE_DIR, LEGACY_DIR)
         state_dir_fd = ensure_state_dir_fd(STATE_DIR)
     except OSError as e:
         sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
         sys.exit(1)
+    if recovery_warning:
+        sys.stderr.write(f"Warning: {recovery_warning}\n")
 
     lock_fd = None
     proc = None
@@ -1579,10 +1681,12 @@ def run_daemon():
 
         # Complete any deferred legacy recovery under daemon.lock before loading collection state.
         try:
-            init_state_dir(STATE_DIR, LEGACY_DIR, _held_daemon_lock_fd=lock_fd)
+            held_warning = init_state_dir(STATE_DIR, LEGACY_DIR, _held_daemon_lock_fd=lock_fd)
         except OSError as e:
             sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
             sys.exit(1)
+        if held_warning and held_warning != recovery_warning:
+            sys.stderr.write(f"Warning: {held_warning}\n")
 
         # Terminate automatically if parent process (e.g. Quickshell) exits
         _set_pdeathsig()
@@ -1882,7 +1986,7 @@ def run_daemon():
             pass
 
 
-def build_status_payload(state, ok=True, err_type="", err_msg="", now=None):
+def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", now=None):
     try:
         safe_state = sanitize_state(dict(state)) if isinstance(state, dict) else _build_default_state()
     except ValueError:
@@ -1979,6 +2083,7 @@ def build_status_payload(state, ok=True, err_type="", err_msg="", now=None):
         "status": status_val,
         "error": error_val,
         "error_type": error_type_val,
+        "warning": warning or "",
         "overview_apps": all_apps[:20],
         "current_apps": current_apps,
         "days": days[:14],
@@ -1987,11 +2092,13 @@ def build_status_payload(state, ok=True, err_type="", err_msg="", now=None):
 
 def run_status():
     try:
-        init_state_dir(STATE_DIR, LEGACY_DIR)
+        recovery_warning = init_state_dir(STATE_DIR, LEGACY_DIR)
         state_dir_fd = ensure_state_dir_fd(STATE_DIR)
     except OSError as e:
         sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
         sys.exit(1)
+    if recovery_warning:
+        sys.stderr.write(f"Warning: {recovery_warning}\n")
 
     try:
         ok, err_type, err_msg = check_bandwhich(probe=False)
@@ -2005,7 +2112,13 @@ def run_status():
         except OSError:
             pass
 
-    result = build_status_payload(state, ok=ok, err_type=err_type, err_msg=err_msg)
+    result = build_status_payload(
+        state,
+        ok=ok,
+        err_type=err_type,
+        err_msg=err_msg,
+        warning=recovery_warning or "",
+    )
     print(json.dumps(result))
 
 def run_self_check():
@@ -2494,22 +2607,93 @@ def run_self_check():
                 "2025-12-31": {"down": 100, "up": 200, "total": 300}
             }
 
-        # Nonzero dst with oversized (>1 MiB) legacy stats.json fails closed without marking .migrated
+        # Valid populated dst succeeds with separate warning when legacy stats.json exceeds 1 MiB
         valid_dst_parent = tmp_path / "valid_dst_huge_src"
         valid_dst_legacy = valid_dst_parent / "bandwhich-usage"
         valid_dst_state = valid_dst_parent / "theju-bot.bandwidth"
         valid_dst_legacy.mkdir(parents=True, mode=0o700)
         valid_dst_state.mkdir(parents=True, mode=0o700)
+        (valid_dst_legacy / "config.json").write_text('{"unit": "MB"}', encoding="utf-8")
         (valid_dst_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
         (valid_dst_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
-        valid_dst_efbig = False
-        try:
-            init_state_dir(valid_dst_state, valid_dst_legacy)
-        except OSError as exc:
-            valid_dst_efbig = exc.errno == errno.EFBIG
-        assert valid_dst_efbig is True
+        warn_msg = init_state_dir(valid_dst_state, valid_dst_legacy)
+        assert warn_msg == LEGACY_OVERSIZED_WARNING
         assert not os.path.lexists(valid_dst_state / MIGRATION_MARKER)
+        assert (valid_dst_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
         assert json.loads((valid_dst_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
+        assert (valid_dst_legacy / "stats.json").stat().st_size > MAX_RECOVERY_STATS_BYTES
+
+        # Both collector daemon startup and status succeed from valid current state and surface the warning
+        huge_cli_home = tmp_path / "huge_legacy_valid_cli"
+        huge_cli_omarchy = huge_cli_home / ".local" / "state" / "omarchy"
+        huge_cli_legacy = huge_cli_omarchy / "bandwhich-usage"
+        huge_cli_state = huge_cli_omarchy / "theju-bot.bandwidth"
+        huge_cli_legacy.mkdir(parents=True, mode=0o700)
+        huge_cli_state.mkdir(parents=True, mode=0o700)
+        (huge_cli_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
+        (huge_cli_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
+        huge_cli_env = os.environ.copy()
+        huge_cli_env["HOME"] = str(huge_cli_home)
+
+        huge_status_res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "status"],
+            env=huge_cli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert huge_status_res.returncode == 0, huge_status_res.stderr
+        assert LEGACY_OVERSIZED_WARNING in huge_status_res.stderr
+        huge_status_json = json.loads(huge_status_res.stdout)
+        assert huge_status_json["today_down"] == 9999
+        assert huge_status_json["warning"] == LEGACY_OVERSIZED_WARNING
+        assert not os.path.lexists(huge_cli_state / MIGRATION_MARKER)
+
+        huge_daemon_proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "daemon"],
+            env=huge_cli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            time.sleep(0.5)
+            assert huge_daemon_proc.poll() is None, huge_daemon_proc.stderr.read()
+            status_during_daemon = subprocess.run(
+                [sys.executable, str(Path(__file__).resolve()), "status"],
+                env=huge_cli_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert status_during_daemon.returncode == 0, status_during_daemon.stderr
+            during_json = json.loads(status_during_daemon.stdout)
+            assert during_json["today_down"] == 9999
+            assert during_json["warning"] == LEGACY_OVERSIZED_WARNING
+        finally:
+            huge_daemon_proc.terminate()
+            _d_out, huge_d_err = huge_daemon_proc.communicate(timeout=5)
+        assert LEGACY_OVERSIZED_WARNING in huge_d_err
+        assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
+        assert (huge_cli_legacy / "stats.json").stat().st_size > MAX_RECOVERY_STATS_BYTES
+
+        # Once legacy stats.json is brought under 1 MiB, next startup imports missing dates cleanly and clears warning
+        (huge_cli_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        fixed_status_res = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "status"],
+            env=huge_cli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert fixed_status_res.returncode == 0, fixed_status_res.stderr
+        fixed_json = json.loads(fixed_status_res.stdout)
+        assert fixed_json["today_down"] == 9999
+        assert fixed_json["warning"] == ""
+        assert (huge_cli_state / MIGRATION_MARKER).is_file()
+        assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+            "2025-12-31": {"down": 100, "up": 200, "total": 300}
+        }
 
         # Interrupted recovery uses dedicated staging dir without deleting unrelated dotfiles, & retries cleanly
         rec_fail_parent = tmp_path / "recover_interrupted"

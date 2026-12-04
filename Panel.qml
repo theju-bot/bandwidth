@@ -28,6 +28,7 @@ Panel {
   readonly property string status: root.hostWidget ? root.hostWidget.status : "ok"
   readonly property string errorMessage: root.hostWidget ? root.hostWidget.errorMessage : ""
   readonly property string errorType: root.hostWidget ? root.hostWidget.errorType : ""
+  readonly property string warningMessage: root.hostWidget ? root.hostWidget.warningMessage : ""
   readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
   readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
   readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
@@ -596,6 +597,41 @@ Panel {
                 visible: root.errorType === "permission"
                 text: "Multi-user note: On shared machines, restrict execution to a dedicated group: sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich $(which bandwhich) && sudo chmod 750 $(which bandwhich)"
                 color: root.dimFg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
+          }
+
+          // ---------- Recovery Warning Banner ----------
+          BorderSurface {
+            visible: root.status !== "error" && root.warningMessage !== ""
+            width: parent.width
+            implicitHeight: warnCol.implicitHeight + Style.space(12)
+            color: Util.alpha(root.upAccent, 0.10)
+            borderSpec: Border.flat(Util.alpha(root.upAccent, 0.35), Math.max(1, Style.space(1)))
+            radius: Style.cornerRadius
+
+            Row {
+              id: warnCol
+              anchors.fill: parent
+              anchors.margins: Style.space(6)
+              spacing: Style.space(6)
+              Text {
+                id: warnIcon
+                textFormat: Text.PlainText
+                text: "!"
+                color: root.upAccent
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Text {
+                textFormat: Text.PlainText
+                width: Math.max(80, warnCol.width - warnIcon.implicitWidth - warnCol.spacing)
+                wrapMode: Text.Wrap
+                text: root.warningMessage
+                color: root.fg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }

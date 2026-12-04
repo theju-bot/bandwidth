@@ -36,6 +36,7 @@ Ui.BarWidget {
   property string status: "ok"
   property string errorMessage: ""
   property string errorType: ""
+  property string warningMessage: ""
   property var overviewApps: []
   property var currentApps: []
   property var daysHistory: []
@@ -129,6 +130,7 @@ Ui.BarWidget {
     root.currentTotalBps = Number(d.current_total_bps) || (root.currentDownBps + root.currentUpBps)
     root.status = d.status || "ok"
     root.errorMessage = d.error || ""
+    root.warningMessage = d.warning || ""
     if (root.status === "error") {
       root.errorType = d.error_type || (root.errorMessage.indexOf("not installed") !== -1 ? "not_installed" : "error")
     } else {
@@ -391,6 +393,7 @@ Ui.BarWidget {
         + " (Right-click to cycle)\n"
         + "Today: ↓ " + Model.formatBytes(root.todayDown, 2) + "  ↑ " + Model.formatBytes(root.todayUp, 2) + "\n"
         + "Live: ↓ " + Model.formatSpeed(root.currentDownBps) + "  ↑ " + Model.formatSpeed(root.currentUpBps)
+        + (root.warningMessage !== "" ? "\nWarning: " + root.warningMessage : "")
 
     onPressed: function(b) {
       if (b === Qt.RightButton) {
