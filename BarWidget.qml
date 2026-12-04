@@ -39,6 +39,12 @@ Ui.BarWidget {
   property var overviewApps: []
   property var currentApps: []
   property var daysHistory: []
+  property var upHistory: []
+  property var downHistory: []
+  property var _upTimedHistory: []
+  property var _downTimedHistory: []
+  readonly property int historyWindowMs: 30000
+  readonly property int maxHistorySamples: 20
   property var lastSnapshot: null
 
   property bool panelRequested: false
@@ -111,6 +117,7 @@ Ui.BarWidget {
 
   function applySnapshot(d) {
     if (!d) return
+    var isNewSnapshot = (d !== root.lastSnapshot)
     root.lastSnapshot = d
     if (d.today_down !== undefined) root.todayDown = Number(d.today_down) || 0
     if (d.today_up !== undefined) root.todayUp = Number(d.today_up) || 0
@@ -130,6 +137,13 @@ Ui.BarWidget {
     if (d.overview_apps !== undefined) root.overviewApps = d.overview_apps || []
     if (d.current_apps !== undefined) root.currentApps = d.current_apps || []
     if (d.days !== undefined) root.daysHistory = d.days || []
+    if (isNewSnapshot && root.status !== "error") {
+      var nowMs = Date.now()
+      root._upTimedHistory = Model.pushHistoryWindow(root._upTimedHistory, root.currentUpBps, nowMs, root.historyWindowMs, root.maxHistorySamples)
+      root._downTimedHistory = Model.pushHistoryWindow(root._downTimedHistory, root.currentDownBps, nowMs, root.historyWindowMs, root.maxHistorySamples)
+      root.upHistory = Model.historyValues(root._upTimedHistory)
+      root.downHistory = Model.historyValues(root._downTimedHistory)
+    }
   }
 
   function broadcastSnapshot(d) {
@@ -146,8 +160,14 @@ Ui.BarWidget {
   function syncFromPrimary() {
     if (root.isPrimary || !root.bar || typeof root.bar.moduleWidgets !== "function") return
     var items = root.bar.moduleWidgets(root.moduleName)
-    if (items && items.length > 0 && items[0] && items[0] !== root && items[0].lastSnapshot) {
-      root.applySnapshot(items[0].lastSnapshot)
+    if (items && items.length > 0 && items[0] && items[0] !== root) {
+      if (items[0].lastSnapshot) {
+        root.applySnapshot(items[0].lastSnapshot)
+      }
+      if (items[0]._upTimedHistory) root._upTimedHistory = items[0]._upTimedHistory.slice()
+      if (items[0]._downTimedHistory) root._downTimedHistory = items[0]._downTimedHistory.slice()
+      if (items[0].upHistory) root.upHistory = items[0].upHistory.slice()
+      if (items[0].downHistory) root.downHistory = items[0].downHistory.slice()
     }
   }
 

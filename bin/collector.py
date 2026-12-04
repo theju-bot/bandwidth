@@ -225,25 +225,83 @@ def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
         os.close(parent_fd)
 
 
-def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd: int, _post_stage_hook=None):
-    """Migrate legacy_path into state_path via 0o700 staging and atomic rename while lock is held."""
+MIGRATION_MARKER = ".migrated"
+
+
+def _open_rel_dir_nofollow(root_fd: int, rel_dirs: tuple[str, ...]) -> int:
+    """Open a relative directory path under root_fd with O_NOFOLLOW at every component."""
+    cur_fd = os.dup(root_fd)
     try:
-        st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
-        if stat.S_ISLNK(st_dest.st_mode):
-            raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+        for part in rel_dirs:
+            next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _write_migration_marker(root_fd: int):
+    """Create and fsync MIGRATION_MARKER (0o600) in root_fd if absent."""
+    try:
+        st = os.lstat(MIGRATION_MARKER, dir_fd=root_fd)
+        if stat.S_ISLNK(st.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlinked migration marker", MIGRATION_MARKER)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Migration marker is not a regular file", MIGRATION_MARKER)
         return
     except FileNotFoundError:
         pass
 
-    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
-        return
+    marker_fd = os.open(
+        MIGRATION_MARKER,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=root_fd,
+    )
+    try:
+        os.fchmod(marker_fd, 0o600)
+        os.write(marker_fd, b"1\n")
+        os.fsync(marker_fd)
+    finally:
+        os.close(marker_fd)
+    os.fsync(root_fd)
 
+
+def _has_migration_marker(root_fd: int) -> bool:
+    """Return True if MIGRATION_MARKER exists as a regular file in root_fd; reject symlinks."""
+    try:
+        st = os.lstat(MIGRATION_MARKER, dir_fd=root_fd)
+    except FileNotFoundError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing symlinked migration marker", MIGRATION_MARKER)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "Migration marker is not a regular file", MIGRATION_MARKER)
+    return True
+
+
+def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int):
+    """Copy legacy_path into a private 0o700 staging dir and verify all expected entries."""
     src_root_fd = None
     dst_root_fd = None
     staging_path = None
     stack = []
+    expected_dirs = []
+    expected_files = []
+    legacy_has_stats = False
     try:
         src_root_fd = _open_dir_nofollow(legacy_path)
+        try:
+            st_stats = os.lstat("stats.json", dir_fd=src_root_fd)
+            if stat.S_ISLNK(st_stats.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlinked legacy stats.json", os.fspath(legacy_path / "stats.json"))
+            if not stat.S_ISREG(st_stats.st_mode):
+                raise OSError(errno.EINVAL, "Legacy stats.json is not a regular file", os.fspath(legacy_path / "stats.json"))
+            legacy_has_stats = True
+        except FileNotFoundError:
+            pass
 
         staging_str = tempfile.mkdtemp(
             prefix=f".{state_path.name}.migrate.",
@@ -255,22 +313,23 @@ def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd:
 
         st_src_root = os.fstat(src_root_fd)
         visited = {(st_src_root.st_dev, st_src_root.st_ino)}
-        stack.append((src_root_fd, dst_root_fd))
+        stack.append((src_root_fd, dst_root_fd, ()))
         src_root_fd = None
         dst_root_fd = None
 
         while stack:
-            cur_src_fd, cur_dst_fd = stack.pop()
+            cur_src_fd, cur_dst_fd, rel_parts = stack.pop()
             try:
                 with os.scandir(cur_src_fd) as entries:
                     for entry in entries:
-                        if entry.name in ("", ".", "..") or entry.is_symlink():
+                        if entry.name in ("", ".", "..", MIGRATION_MARKER):
+                            continue
+                        if entry.is_symlink():
+                            if rel_parts == () and entry.name == "stats.json":
+                                raise OSError(errno.ELOOP, "Refusing symlinked legacy stats.json", os.fspath(legacy_path / "stats.json"))
                             continue
                         if entry.is_dir(follow_symlinks=False):
-                            try:
-                                sub_src_fd = _open_dir_nofollow(entry.name, dir_fd=cur_src_fd)
-                            except OSError:
-                                continue
+                            sub_src_fd = _open_dir_nofollow(entry.name, dir_fd=cur_src_fd)
                             st_sub = os.fstat(sub_src_fd)
                             key = (st_sub.st_dev, st_sub.st_ino)
                             if key in visited:
@@ -287,17 +346,17 @@ def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd:
                                 if sub_dst_fd is not None:
                                     os.close(sub_dst_fd)
                                 raise
-                            stack.append((sub_src_fd, sub_dst_fd))
+                            sub_rel = rel_parts + (entry.name,)
+                            expected_dirs.append(sub_rel)
+                            stack.append((sub_src_fd, sub_dst_fd, sub_rel))
                         elif entry.is_file(follow_symlinks=False):
-                            try:
-                                src_file_fd = _open_file_nofollow(entry.name, dir_fd=cur_src_fd)
-                            except OSError:
-                                continue
+                            src_file_fd = _open_file_nofollow(entry.name, dir_fd=cur_src_fd)
+                            st_src_file = os.fstat(src_file_fd)
                             dst_file_fd = None
                             try:
                                 dst_file_fd = os.open(
                                     entry.name,
-                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                     0o600,
                                     dir_fd=cur_dst_fd,
                                 )
@@ -311,12 +370,239 @@ def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd:
                                 shutil.copyfileobj(src_f, dst_f)
                                 dst_f.flush()
                                 os.fsync(dst_f.fileno())
+                            expected_files.append((rel_parts + (entry.name,), st_src_file.st_size))
                 os.fsync(cur_dst_fd)
             finally:
                 os.close(cur_src_fd)
                 os.close(cur_dst_fd)
 
         enforce_private_permissions(staging_path)
+        _verify_staged_tree(staging_path, parent_fd, expected_dirs, expected_files, legacy_has_stats)
+        result = (staging_path, expected_dirs, expected_files)
+        staging_path = None
+        return result
+    finally:
+        for fd in (src_root_fd, dst_root_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        while stack:
+            s_fd, d_fd, _ = stack.pop()
+            for fd in (s_fd, d_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        if staging_path is not None and os.path.lexists(staging_path):
+            shutil.rmtree(staging_path, ignore_errors=True)
+
+
+def _verify_staged_tree(
+    staging_path: Path,
+    parent_fd: int,
+    expected_dirs: list,
+    expected_files: list,
+    legacy_has_stats: bool,
+):
+    """Verify every expected legacy entry was staged cleanly with 0o700/0o600 before publication."""
+    staging_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
+    try:
+        for rel_dir in expected_dirs:
+            dfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
+            try:
+                if stat.S_IMODE(os.fstat(dfd).st_mode) != 0o700:
+                    raise OSError(errno.EACCES, "Staged directory has wrong permissions", "/".join(rel_dir))
+            finally:
+                os.close(dfd)
+
+        staged_stats_seen = False
+        for rel_parts, expected_size in expected_files:
+            pfd = _open_rel_dir_nofollow(staging_fd, rel_parts[:-1])
+            try:
+                ffd = _open_file_nofollow(rel_parts[-1], dir_fd=pfd)
+                try:
+                    st = os.fstat(ffd)
+                    if not stat.S_ISREG(st.st_mode) or st.st_size != expected_size:
+                        raise OSError(errno.EIO, "Incomplete staged migration file", "/".join(rel_parts))
+                    if stat.S_IMODE(st.st_mode) != 0o600:
+                        raise OSError(errno.EACCES, "Staged file has wrong permissions", "/".join(rel_parts))
+                finally:
+                    os.close(ffd)
+            finally:
+                os.close(pfd)
+            if rel_parts == ("stats.json",):
+                staged_stats_seen = True
+
+        if legacy_has_stats and not staged_stats_seen:
+            raise OSError(errno.ENOENT, "Expected stats.json missing from staged migration", os.fspath(staging_path))
+    finally:
+        os.close(staging_fd)
+
+
+def _read_file_bytes_nofollow(name: str, dir_fd: int) -> bytes:
+    """Read a regular file inside dir_fd without following symlinks."""
+    ffd = _open_file_nofollow(name, dir_fd=dir_fd)
+    with os.fdopen(ffd, "rb") as f:
+        return f.read()
+
+
+def _should_replace_partial_stats(dst_parent_fd: int, staged_parent_fd: int) -> bool:
+    """True when existing un-marked stats.json is corrupt/empty or an all-zero placeholder and staged copy has data."""
+    raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd)
+    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd)
+
+    try:
+        src_data = json.loads(raw_src.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return False
+    if not isinstance(src_data, dict):
+        return False
+
+    try:
+        dst_data = json.loads(raw_dst.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return True
+
+    if not isinstance(dst_data, dict):
+        return True
+
+    if (
+        "date" in dst_data
+        and dst_data.get("today_down", 0) == 0
+        and dst_data.get("today_up", 0) == 0
+        and not dst_data.get("apps")
+        and not dst_data.get("history")
+        and (
+            src_data.get("today_down", 0) > 0
+            or src_data.get("today_up", 0) > 0
+            or bool(src_data.get("apps"))
+            or bool(src_data.get("history"))
+        )
+    ):
+        return True
+    return False
+
+
+def _recover_existing_state_locked(legacy_path: Path, state_path: Path, parent_fd: int):
+    """Recover missing legacy state into an existing un-marked state_path without clobbering existing files."""
+    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
+        return
+
+    state_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
+    staging_path = None
+    try:
+        if _has_migration_marker(state_fd):
+            return
+
+        staging_path, expected_dirs, expected_files = _stage_legacy_tree(legacy_path, state_path, parent_fd)
+        staging_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
+        try:
+            for rel_dir in expected_dirs:
+                cur_fd = os.dup(state_fd)
+                try:
+                    for part in rel_dir:
+                        try:
+                            st = os.lstat(part, dir_fd=cur_fd)
+                            if stat.S_ISLNK(st.st_mode):
+                                raise OSError(errno.ELOOP, "Refusing symlink inside state directory", part)
+                        except FileNotFoundError:
+                            os.mkdir(part, 0o700, dir_fd=cur_fd)
+                            os.fsync(cur_fd)
+                        next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
+                        os.fchmod(next_fd, 0o700)
+                        os.close(cur_fd)
+                        cur_fd = next_fd
+                finally:
+                    os.close(cur_fd)
+
+            for rel_parts, _expected_size in expected_files:
+                fname = rel_parts[-1]
+                dst_pfd = _open_rel_dir_nofollow(state_fd, rel_parts[:-1])
+                src_pfd = _open_rel_dir_nofollow(staging_fd, rel_parts[:-1])
+                try:
+                    needs_copy = False
+                    replace_existing = False
+                    try:
+                        st_existing = os.lstat(fname, dir_fd=dst_pfd)
+                        if stat.S_ISLNK(st_existing.st_mode):
+                            raise OSError(errno.ELOOP, "Refusing symlink inside state directory", fname)
+                        if not stat.S_ISREG(st_existing.st_mode):
+                            raise OSError(errno.EINVAL, "State entry is not a regular file", fname)
+                        if rel_parts == ("stats.json",) and _should_replace_partial_stats(dst_pfd, src_pfd):
+                            replace_existing = True
+                    except FileNotFoundError:
+                        needs_copy = True
+
+                    if needs_copy or replace_existing:
+                        src_ffd = _open_file_nofollow(fname, dir_fd=src_pfd)
+                        tmp_name = f".{fname}.recover.{os.getpid()}.{time.time_ns()}" if replace_existing else fname
+                        dst_ffd = None
+                        try:
+                            dst_ffd = os.open(
+                                tmp_name,
+                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                                0o600,
+                                dir_fd=dst_pfd,
+                            )
+                            os.fchmod(dst_ffd, 0o600)
+                        except Exception:
+                            os.close(src_ffd)
+                            if dst_ffd is not None:
+                                os.close(dst_ffd)
+                            raise
+                        try:
+                            with os.fdopen(src_ffd, "rb") as sf, os.fdopen(dst_ffd, "wb") as df:
+                                shutil.copyfileobj(sf, df)
+                                df.flush()
+                                os.fsync(df.fileno())
+                            if replace_existing:
+                                os.replace(tmp_name, fname, src_dir_fd=dst_pfd, dst_dir_fd=dst_pfd)
+                        except Exception:
+                            if replace_existing:
+                                try:
+                                    os.unlink(tmp_name, dir_fd=dst_pfd)
+                                except OSError:
+                                    pass
+                            raise
+                        os.fsync(dst_pfd)
+                finally:
+                    os.close(dst_pfd)
+                    os.close(src_pfd)
+        finally:
+            os.close(staging_fd)
+
+        enforce_private_permissions(state_path)
+        _write_migration_marker(state_fd)
+    finally:
+        os.close(state_fd)
+        if staging_path is not None and os.path.lexists(staging_path):
+            shutil.rmtree(staging_path, ignore_errors=True)
+
+
+def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd: int, _post_stage_hook=None):
+    """Migrate legacy_path into state_path via 0o700 staging and atomic rename while lock is held."""
+    try:
+        st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st_dest.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+        return
+    except FileNotFoundError:
+        pass
+
+    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
+        return
+
+    staging_path = None
+    try:
+        staging_path, _expected_dirs, _expected_files = _stage_legacy_tree(legacy_path, state_path, parent_fd)
+        staging_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
+        try:
+            _write_migration_marker(staging_fd)
+        finally:
+            os.close(staging_fd)
+
         if _post_stage_hook is not None:
             _post_stage_hook(staging_path, state_path)
 
@@ -337,19 +623,6 @@ def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd:
                 return
             raise
     finally:
-        for fd in (src_root_fd, dst_root_fd):
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        while stack:
-            s_fd, d_fd = stack.pop()
-            for fd in (s_fd, d_fd):
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
         if staging_path is not None and os.path.lexists(staging_path):
             shutil.rmtree(staging_path, ignore_errors=True)
 
@@ -360,11 +633,11 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
     state_path = Path(state_dir)
     _verify_non_symlink_state_paths(state_path)
 
-    if os.path.lexists(state_path):
-        if state_path.is_symlink():
-            raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
-        return
-    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
+    if state_path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+    if not os.path.lexists(state_path) and (
+        not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir()
+    ):
         return
 
     if not os.path.lexists(state_path.parent):
@@ -376,12 +649,18 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
     try:
         lock_fd = _open_migrate_lock(parent_fd, state_path.name)
         _verify_non_symlink_state_paths(state_path)
-        _migrate_legacy_state_locked(
-            legacy_path,
-            state_path,
-            parent_fd,
-            _post_stage_hook=_post_stage_hook,
-        )
+        try:
+            st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st_dest.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+            _recover_existing_state_locked(legacy_path, state_path, parent_fd)
+        except FileNotFoundError:
+            _migrate_legacy_state_locked(
+                legacy_path,
+                state_path,
+                parent_fd,
+                _post_stage_hook=_post_stage_hook,
+            )
     finally:
         if lock_fd is not None:
             try:
@@ -392,8 +671,9 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
 
 
 def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None):
-    """Ensure existing real state_dir is owner-only, or migrate from real legacy_dir under lock."""
+    """Ensure existing real state_dir is owner-only and complete, or migrate from legacy_dir under lock."""
     state_path = Path(state_dir)
+    legacy_path = Path(legacy_dir)
     _verify_non_symlink_state_paths(state_path)
 
     parent_path = state_path.parent
@@ -411,9 +691,10 @@ def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None):
             if stat.S_ISLNK(st_dest.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
             enforce_private_permissions(state_path)
+            _recover_existing_state_locked(legacy_path, state_path, parent_fd)
         except FileNotFoundError:
             _migrate_legacy_state_locked(
-                Path(legacy_dir),
+                legacy_path,
                 state_path,
                 parent_fd,
                 _post_stage_hook=_post_stage_hook,
@@ -1769,6 +2050,123 @@ def run_self_check():
         assert not os.path.lexists(symlink_lock_parent / "theju-bot.bandwidth")
         assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
 
+        # Unreadable legacy files/dirs fail closed without publishing partial STATE_DIR, and retry succeeds
+        if os.geteuid() != 0:
+            unreadable_cases = (
+                ("unreadable_stats", "stats.json", 0o000),
+                ("unreadable_nested_file", "nested/extra.json", 0o000),
+                ("unreadable_nested_dir", "nested", 0o000),
+            )
+            for case_name, target_rel, bad_mode in unreadable_cases:
+                case_parent = tmp_path / case_name
+                case_legacy = case_parent / "bandwhich-usage"
+                case_nested = case_legacy / "nested"
+                case_nested.mkdir(parents=True, mode=0o700)
+                (case_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+                (case_nested / "extra.json").write_text('{"nested": true}', encoding="utf-8")
+                case_state = case_parent / "theju-bot.bandwidth"
+
+                bad_target = case_legacy / target_rel
+                restore_mode = 0o700 if bad_target.is_dir() else 0o600
+                os.chmod(bad_target, bad_mode)
+                failed_unreadable = False
+                try:
+                    init_state_dir(case_state, case_legacy)
+                except OSError:
+                    failed_unreadable = True
+                finally:
+                    os.chmod(bad_target, restore_mode)
+                assert failed_unreadable is True, case_name
+                assert not os.path.lexists(case_state), case_name
+                assert not [p for p in case_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
+
+                init_state_dir(case_state, case_legacy)
+                assert (case_state / MIGRATION_MARKER).is_file()
+                assert stat.S_IMODE((case_state / MIGRATION_MARKER).stat().st_mode) == 0o600
+                assert json.loads((case_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+                    "2025-12-31": {"down": 100, "up": 200, "total": 300}
+                }
+                assert (case_state / "nested" / "extra.json").read_text(encoding="utf-8") == '{"nested": true}'
+
+        # Symlinked legacy stats.json fails closed without publishing STATE_DIR
+        sym_stats_parent = tmp_path / "sym_stats_parent"
+        sym_stats_legacy = sym_stats_parent / "bandwhich-usage"
+        sym_stats_legacy.mkdir(parents=True, mode=0o700)
+        (sym_stats_legacy / "stats.json").symlink_to(outside_file)
+        sym_stats_state = sym_stats_parent / "theju-bot.bandwidth"
+        sym_stats_rejected = False
+        try:
+            init_state_dir(sym_stats_state, sym_stats_legacy)
+        except OSError as exc:
+            sym_stats_rejected = exc.errno == errno.ELOOP
+        assert sym_stats_rejected is True
+        assert not os.path.lexists(sym_stats_state)
+
+        # Partial STATE_DIR left by earlier versions recovers missing/placeholder legacy state safely
+        partial_empty_parent = tmp_path / "partial_empty"
+        partial_empty_legacy = partial_empty_parent / "bandwhich-usage"
+        partial_empty_state = partial_empty_parent / "theju-bot.bandwidth"
+        (partial_empty_legacy / "nested").mkdir(parents=True, mode=0o700)
+        partial_empty_state.mkdir(parents=True, mode=0o700)
+        (partial_empty_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        (partial_empty_legacy / "config.json").write_text('{"unit": "MB"}', encoding="utf-8")
+        (partial_empty_legacy / "nested" / "extra.json").write_text('{"nested": true}', encoding="utf-8")
+        (partial_empty_state / "config.json").write_text('{"unit": "KB"}', encoding="utf-8")
+        (partial_empty_state / "daemon.lock").write_text("99999\n", encoding="utf-8")
+
+        if os.geteuid() != 0:
+            os.chmod(partial_empty_legacy / "stats.json", 0o000)
+            recovery_blocked = False
+            try:
+                init_state_dir(partial_empty_state, partial_empty_legacy)
+            except OSError:
+                recovery_blocked = True
+            finally:
+                os.chmod(partial_empty_legacy / "stats.json", 0o600)
+            assert recovery_blocked is True
+            assert not (partial_empty_state / MIGRATION_MARKER).exists()
+            assert not (partial_empty_state / "stats.json").exists()
+
+        init_state_dir(partial_empty_state, partial_empty_legacy)
+        assert (partial_empty_state / MIGRATION_MARKER).is_file()
+        assert json.loads((partial_empty_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+            "2025-12-31": {"down": 100, "up": 200, "total": 300}
+        }
+        assert (partial_empty_state / "config.json").read_text(encoding="utf-8") == '{"unit": "KB"}'
+        assert (partial_empty_state / "daemon.lock").read_text(encoding="utf-8") == "99999\n"
+        assert (partial_empty_state / "nested" / "extra.json").read_text(encoding="utf-8") == '{"nested": true}'
+
+        # Partial STATE_DIR with zero-default or truncated stats.json from earlier partial run also recovers
+        for bad_stats_content in (
+            "",
+            json.dumps({"date": get_today_str(), "today_down": 0, "today_up": 0, "apps": {}, "history": {}}),
+        ):
+            ph_parent = tmp_path / ("ph_empty" if bad_stats_content == "" else "ph_zero")
+            ph_legacy = ph_parent / "bandwhich-usage"
+            ph_state = ph_parent / "theju-bot.bandwidth"
+            ph_legacy.mkdir(parents=True, mode=0o700)
+            ph_state.mkdir(parents=True, mode=0o700)
+            (ph_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+            (ph_state / "stats.json").write_text(bad_stats_content, encoding="utf-8")
+            init_state_dir(ph_state, ph_legacy)
+            assert (ph_state / MIGRATION_MARKER).is_file()
+            assert json.loads((ph_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+                "2025-12-31": {"down": 100, "up": 200, "total": 300}
+            }
+
+        # Existing non-empty stats.json without marker is preserved (not overwritten)
+        preserve_parent = tmp_path / "preserve_existing"
+        preserve_legacy = preserve_parent / "bandwhich-usage"
+        preserve_state = preserve_parent / "theju-bot.bandwidth"
+        preserve_legacy.mkdir(parents=True, mode=0o700)
+        preserve_state.mkdir(parents=True, mode=0o700)
+        (preserve_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        newer_payload = {"date": get_today_str(), "today_down": 9999, "today_up": 111, "apps": {}, "history": {}}
+        (preserve_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
+        init_state_dir(preserve_state, preserve_legacy)
+        assert (preserve_state / MIGRATION_MARKER).is_file()
+        assert json.loads((preserve_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
+
         # Cross-process concurrent migration race tests:
         # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
         # 2) Direct ensure_state_dir_fd while migration is staging
@@ -2015,6 +2413,42 @@ def run_self_check():
         assert fail_daemon.returncode != 0
         assert "Refusing insecure state directory" in fail_daemon.stderr
         assert not (outside_dir / "theju-bot.bandwidth").exists()
+
+        # Unreadable legacy stats.json via CLI status/daemon fails without masking legacy state, then recovers
+        cli_home = tmp_path / "cli_migration_home"
+        cli_omarchy = cli_home / ".local" / "state" / "omarchy"
+        cli_legacy = cli_omarchy / "bandwhich-usage"
+        cli_state = cli_omarchy / "theju-bot.bandwidth"
+        cli_legacy.mkdir(parents=True, mode=0o700)
+        (cli_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        cli_env = os.environ.copy()
+        cli_env["HOME"] = str(cli_home)
+        if os.geteuid() != 0:
+            os.chmod(cli_legacy / "stats.json", 0o000)
+            try:
+                blocked_status = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve()), "status"],
+                    env=cli_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+            finally:
+                os.chmod(cli_legacy / "stats.json", 0o600)
+            assert blocked_status.returncode != 0
+            assert not os.path.lexists(cli_state)
+
+        recovered_status = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "status"],
+            env=cli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert recovered_status.returncode == 0, recovered_status.stderr
+        cli_payload = json.loads(recovered_status.stdout)
+        assert cli_payload["today_down"] == 4242 and cli_payload["today_up"] == 1337
+        assert len(cli_payload["days"]) >= 2
 
         # _reap_process(wait_for_exit=True) preserves child's real non-zero exit code after EOF
         short_proc = subprocess.Popen(

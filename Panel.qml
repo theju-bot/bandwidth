@@ -31,6 +31,8 @@ Panel {
   readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
   readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
   readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
+  readonly property var upHistory: root.hostWidget ? root.hostWidget.upHistory : []
+  readonly property var downHistory: root.hostWidget ? root.hostWidget.downHistory : []
 
   // Active tab: 0 = Overview, 1 = Live Activity, 2 = Usage History
   property int currentTab: 0
@@ -38,9 +40,19 @@ Panel {
   readonly property string fontFamily: Style.font.family
   readonly property color themeAccent: Commons.Color.accent
   readonly property color fg: Commons.Color.popups.text || Commons.Color.foreground
-  readonly property color dimFg: Qt.rgba(fg.r, fg.g, fg.b, 0.72)
+  readonly property color dimFg: Util.alpha(fg, 0.72)
   readonly property color cardBg: Util.alpha(fg, 0.04)
-  readonly property color cardBorder: Util.alpha(Commons.Color.popups.border || themeAccent, 0.12)
+  readonly property color cardBorder: Util.alpha(Commons.Color.popups.border || themeAccent, 0.14)
+
+  readonly property var tabItems: [
+    { tabIndex: 0, icon: "󰕰", label: "Overview" },
+    { tabIndex: 1, icon: "", label: "Live Activity" },
+    { tabIndex: 2, icon: "󰥔", label: "Usage History" }
+  ]
+
+  readonly property var activeRows: root.currentTab === 0
+    ? (root.overviewApps || [])
+    : (root.currentTab === 1 ? (root.currentApps || []) : (root.daysHistory || []))
 
   property var themePalette: ({})
 
@@ -114,6 +126,202 @@ Panel {
     if (root.opened) root.refresh();
   }
 
+  component SparklineCanvas: Canvas {
+    id: spark
+    property var samples: []
+    property color accentColor: "transparent"
+
+    function rgbaStr(c, a) {
+      var r = Math.round(c.r * 255)
+      var g = Math.round(c.g * 255)
+      var b = Math.round(c.b * 255)
+      return "rgba(" + r + "," + g + "," + b + "," + a + ")"
+    }
+
+    function traceCurve(ctx, pts) {
+      ctx.moveTo(pts[0].x, pts[0].y)
+      if (pts.length === 2) {
+        ctx.lineTo(pts[1].x, pts[1].y)
+        return
+      }
+      for (var i = 1; i < pts.length - 1; i++) {
+        var mx = (pts[i].x + pts[i + 1].x) * 0.5
+        var my = (pts[i].y + pts[i + 1].y) * 0.5
+        ctx.quadraticCurveTo(pts[i].x, pts[i].y, mx, my)
+      }
+      var last = pts[pts.length - 1]
+      ctx.lineTo(last.x, last.y)
+    }
+
+    onSamplesChanged: requestPaint()
+    onAccentColorChanged: requestPaint()
+    onWidthChanged: requestPaint()
+    onHeightChanged: requestPaint()
+    onVisibleChanged: if (visible) requestPaint()
+
+    onPaint: {
+      if (!available || width <= 0 || height <= 0) return
+      var ctx = getContext("2d")
+      ctx.clearRect(0, 0, width, height)
+
+      var raw = Array.isArray(samples) ? samples : []
+      if (raw.length === 0) return
+
+      var vals = []
+      for (var i = 0; i < raw.length; i++) {
+        var n = Number(raw[i])
+        vals.push(isFinite(n) && n > 0 ? n : 0)
+      }
+      if (vals.length === 1) vals.push(vals[0])
+
+      var maxVal = 0
+      for (var j = 0; j < vals.length; j++) {
+        if (vals[j] > maxVal) maxVal = vals[j]
+      }
+      if (maxVal <= 0) maxVal = 1
+
+      var padTop = Math.max(4, Math.round(height * 0.16))
+      var padBottom = Math.max(2, Math.round(height * 0.08))
+      var padLeft = 2
+      var padRight = 1
+      var drawW = Math.max(1, width - padLeft - padRight)
+      var drawH = Math.max(1, height - padTop - padBottom)
+
+      var pts = []
+      for (var k = 0; k < vals.length; k++) {
+        var x = padLeft + (k / (vals.length - 1)) * drawW
+        var y = (height - padBottom) - (vals[k] / maxVal) * drawH
+        pts.push({ x: x, y: y })
+      }
+
+      ctx.beginPath()
+      traceCurve(ctx, pts)
+      ctx.lineTo(pts[pts.length - 1].x, height)
+      ctx.lineTo(pts[0].x, height)
+      ctx.closePath()
+      var grad = ctx.createLinearGradient(0, padTop, 0, height)
+      grad.addColorStop(0.0, rgbaStr(accentColor, 0.34))
+      grad.addColorStop(1.0, rgbaStr(accentColor, 0.0))
+      ctx.fillStyle = grad
+      ctx.fill()
+
+      ctx.beginPath()
+      traceCurve(ctx, pts)
+      ctx.strokeStyle = rgbaStr(accentColor, 0.95)
+      ctx.lineWidth = Math.max(1.5, Style.space(1.6))
+      ctx.lineCap = "round"
+      ctx.lineJoin = "round"
+      ctx.stroke()
+    }
+  }
+
+  component HeroMetricCard: BorderSurface {
+    id: heroCard
+    required property string title
+    required property string arrowGlyph
+    required property string totalText
+    required property string liveText
+    required property color accentColor
+    required property var historySamples
+    required property string fontFamily
+    required property color fgColor
+    required property color dimFgColor
+
+    implicitHeight: Math.max(Style.space(92), heroCol.implicitHeight + Style.space(20))
+    radius: Style.cornerRadius
+    clip: true
+    borderSpec: Border.flat(Util.alpha(heroCard.accentColor, 0.4), Math.max(1, Style.space(1)))
+    gradient: Gradient {
+      orientation: Gradient.Vertical
+      GradientStop { position: 0.0; color: Util.alpha(heroCard.accentColor, 0.05) }
+      GradientStop { position: 1.0; color: Util.alpha(heroCard.accentColor, 0.16) }
+    }
+
+    SparklineCanvas {
+      z: 0
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      width: Math.round(parent.width * 0.46)
+      height: Math.round(parent.height * 0.56)
+      samples: heroCard.historySamples
+      accentColor: heroCard.accentColor
+    }
+
+    Column {
+      id: heroCol
+      z: 1
+      anchors.left: parent.left
+      anchors.right: parent.right
+      anchors.top: parent.top
+      anchors.margins: Style.space(10)
+      spacing: Style.space(4)
+
+      Row {
+        spacing: Style.space(7)
+
+        BorderSurface {
+          width: Style.space(24)
+          height: Style.space(24)
+          radius: Math.min(Style.cornerRadius, Style.space(6))
+          color: Util.alpha(heroCard.accentColor, 0.18)
+          borderSpec: Border.flat(Util.alpha(heroCard.accentColor, 0.35), Math.max(1, Style.space(1)))
+
+          Text {
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: heroCard.arrowGlyph
+            color: heroCard.accentColor
+            font.family: heroCard.fontFamily
+            font.pixelSize: Style.font.bodySmall
+            font.bold: true
+          }
+        }
+
+        Text {
+          anchors.verticalCenter: parent.verticalCenter
+          textFormat: Text.PlainText
+          text: heroCard.title
+          color: heroCard.dimFgColor
+          font.family: heroCard.fontFamily
+          font.pixelSize: Style.font.body
+          font.bold: true
+        }
+      }
+
+      Text {
+        width: parent.width
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: heroCard.totalText
+        color: heroCard.fgColor
+        font.family: heroCard.fontFamily
+        font.pixelSize: Style.space(19)
+        font.bold: true
+      }
+
+      Row {
+        spacing: Style.space(4)
+
+        Text {
+          textFormat: Text.PlainText
+          text: "Live:"
+          color: heroCard.dimFgColor
+          font.family: heroCard.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+
+        Text {
+          textFormat: Text.PlainText
+          text: heroCard.liveText
+          color: heroCard.accentColor
+          font.family: heroCard.fontFamily
+          font.pixelSize: Style.font.caption
+          font.bold: true
+        }
+      }
+    }
+  }
+
   KeyboardPanel {
     id: panel
     anchorItem: root.anchorItem
@@ -121,58 +329,71 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: panel.loadedContent
-    contentWidth: panel.fittedContentWidth(Style.space(410))
-    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(520))
+    contentWidth: panel.fittedContentWidth(Style.space(430))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(605))
 
     content: PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      implicitHeight: column.implicitHeight
+      implicitHeight: topSection.implicitHeight + Style.space(10) + tableHeaderBox.implicitHeight + tableDivider.height + tableRowsCol.implicitHeight + Style.space(28)
       onCloseRequested: root.close()
       onTabRequested: function(direction) { root.switchPanel(direction) }
+      onMoveRequested: function(dx, _dy) {
+        if (dx !== 0) root.currentTab = (root.currentTab + (dx > 0 ? 1 : 2)) % 3
+      }
+      onTextKey: function(t, _modifiers) {
+        if (t === "1") root.currentTab = 0
+        else if (t === "2") root.currentTab = 1
+        else if (t === "3") root.currentTab = 2
+      }
 
-      Flickable {
-        id: flick
-        anchors.fill: parent
-        contentWidth: width
-        contentHeight: column.implicitHeight
-        clip: true
-        boundsBehavior: Flickable.StopAtBounds
-        flickableDirection: Flickable.VerticalFlick
-        interactive: contentHeight > height
-
-        ScrollBar.vertical: ScrollBar {
-          policy: ScrollBar.AsNeeded
+      Connections {
+        target: root
+        function onCurrentTabChanged() {
+          tableFlick.contentY = 0
         }
+      }
 
-        Column {
-          id: column
-          width: flick.width
-          spacing: Style.space(8)
+      Column {
+        id: topSection
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        spacing: Style.space(10)
 
           // ---------- Header Row ----------
           Item {
             id: titleArea
             width: parent.width
-            implicitHeight: leftHeader.implicitHeight + Style.space(4)
+            implicitHeight: Math.max(headerBadge.height, headerTextCol.implicitHeight) + Style.space(2)
 
             Row {
               id: leftHeader
               anchors.left: parent.left
-              anchors.leftMargin: Style.space(6)
               anchors.verticalCenter: parent.verticalCenter
               spacing: Style.space(10)
 
-              Text {
-                textFormat: Text.PlainText
-                text: "󱘖"
-                font.family: root.fontFamily
-                font.pixelSize: Style.space(26)
-                color: root.themeAccent
+              BorderSurface {
+                id: headerBadge
+                width: Style.space(38)
+                height: Style.space(38)
+                radius: Style.cornerRadius
+                color: Util.alpha(root.themeAccent, 0.16)
+                borderSpec: Border.flat(Util.alpha(root.themeAccent, 0.35), Math.max(1, Style.space(1)))
                 anchors.verticalCenter: parent.verticalCenter
+
+                Text {
+                  anchors.centerIn: parent
+                  textFormat: Text.PlainText
+                  text: "󰤨"
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.space(20)
+                  color: root.themeAccent
+                }
               }
 
               Column {
+                id: headerTextCol
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(2)
 
@@ -185,173 +406,119 @@ Panel {
                   font.bold: true
                 }
 
-                Text {
-                  textFormat: Text.PlainText
-                  text: "TODAY'S BANDWIDTH (BANDWHICH)"
-                  color: root.dimFg
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.bodySmall
+                Row {
+                  spacing: Style.space(5)
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: "󰃭"
+                    color: root.dimFg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
+
+                  Text {
+                    anchors.verticalCenter: parent.verticalCenter
+                    textFormat: Text.PlainText
+                    text: "Today's Bandwidth (bandwhich)"
+                    color: root.dimFg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.bodySmall
+                  }
                 }
               }
             }
           }
 
-          // ---------- Bandwidth Metric Cards (Upload on left, Download on right, Live speeds beneath) ----------
+          // ---------- Upload & Download Hero Cards ----------
           Row {
             width: parent.width
             spacing: Style.space(8)
 
-            // Upload Metric Card
-            BorderSurface {
+            HeroMetricCard {
               id: upMetricCard
-              width: Math.floor((parent.width - Style.space(8)) / 2)
-              implicitHeight: Style.space(60)
-              color: root.cardBg
-              radius: Style.cornerRadius
-              borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
-
-              Column {
-                anchors.centerIn: parent
-                spacing: Style.space(2)
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: "↑ Upload"
-                  color: root.upAccent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: Model.formatBytes(root.todayUp, 2)
-                  color: root.fg
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(18)
-                  font.bold: true
-                }
-
-                Row {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  spacing: Style.space(3)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "Live:"
-                    color: root.dimFg
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: Model.formatSpeed(root.currentUpBps)
-                    color: root.upAccent
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
-                }
-              }
+              width: Math.floor((topSection.width - Style.space(8)) / 2)
+              title: "Upload"
+              arrowGlyph: "↑"
+              totalText: Model.formatBytes(root.todayUp, 2)
+              liveText: Model.formatSpeed(root.currentUpBps)
+              accentColor: root.upAccent
+              historySamples: root.upHistory
+              fontFamily: root.fontFamily
+              fgColor: root.fg
+              dimFgColor: root.dimFg
             }
 
-            // Download Metric Card
-            BorderSurface {
+            HeroMetricCard {
               id: downMetricCard
-              width: parent.width - Style.space(8) - upMetricCard.width
-              implicitHeight: Style.space(60)
-              color: root.cardBg
-              radius: Style.cornerRadius
-              borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
-
-              Column {
-                anchors.centerIn: parent
-                spacing: Style.space(2)
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: "↓ Download"
-                  color: root.downAccent
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  font.bold: true
-                }
-
-                Text {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  textFormat: Text.PlainText
-                  text: Model.formatBytes(root.todayDown, 2)
-                  color: root.fg
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.space(18)
-                  font.bold: true
-                }
-
-                Row {
-                  anchors.horizontalCenter: parent.horizontalCenter
-                  spacing: Style.space(3)
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: "Live:"
-                    color: root.dimFg
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                  }
-
-                  Text {
-                    textFormat: Text.PlainText
-                    text: Model.formatSpeed(root.currentDownBps)
-                    color: root.downAccent
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.caption
-                    font.bold: true
-                  }
-                }
-              }
+              width: topSection.width - Style.space(8) - upMetricCard.width
+              title: "Download"
+              arrowGlyph: "↓"
+              totalText: Model.formatBytes(root.todayDown, 2)
+              liveText: Model.formatSpeed(root.currentDownBps)
+              accentColor: root.downAccent
+              historySamples: root.downHistory
+              fontFamily: root.fontFamily
+              fgColor: root.fg
+              dimFgColor: root.dimFg
             }
           }
 
-          // Total Transferred (Subtle secondary metric)
-          Item {
+          // ---------- Total Data Today Pill Bar ----------
+          BorderSurface {
             width: parent.width
-            implicitHeight: totalRow.implicitHeight
+            implicitHeight: Math.max(Style.space(36), totalPillLeft.implicitHeight + Style.space(14))
+            color: root.cardBg
+            radius: Style.cornerRadius
+            borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
 
             Row {
-              id: totalRow
-              anchors.centerIn: parent
-              spacing: Style.space(6)
+              id: totalPillLeft
+              anchors.left: parent.left
+              anchors.leftMargin: Style.space(12)
+              anchors.verticalCenter: parent.verticalCenter
+              spacing: Style.space(8)
 
               Text {
+                anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
-                text: "Total data today:"
+                text: "󰌨"
                 color: root.dimFg
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+                font.pixelSize: Style.font.subtitle
               }
 
               Text {
+                anchors.verticalCenter: parent.verticalCenter
                 textFormat: Text.PlainText
-                text: Model.formatBytes(root.todayTotal, 2)
-                color: root.themeAccent
+                text: "Total data today"
+                color: root.fg
                 font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
+                font.pixelSize: Style.font.body
               }
+            }
+
+            Text {
+              anchors.right: parent.right
+              anchors.rightMargin: Style.space(12)
+              anchors.verticalCenter: parent.verticalCenter
+              textFormat: Text.PlainText
+              text: Model.formatBytes(root.todayTotal, 2)
+              color: root.downAccent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.subtitle
+              font.bold: true
             }
           }
 
-          // Error banner
+          // ---------- Error Banner ----------
           BorderSurface {
             visible: root.status === "error"
             width: parent.width
             implicitHeight: errCol.implicitHeight + Style.space(16)
-            color: Qt.rgba(0.9, 0.2, 0.2, 0.12)
-            borderSpec: Border.flat(Qt.rgba(0.9, 0.2, 0.2, 0.4), Math.max(1, Style.space(1)))
+            color: Util.alpha(Commons.Color.urgent, 0.12)
+            borderSpec: Border.flat(Util.alpha(Commons.Color.urgent, 0.4), Math.max(1, Style.space(1)))
             radius: Style.cornerRadius
 
             Column {
@@ -402,7 +569,9 @@ Panel {
                 visible: root.errorType === "not_installed" || root.errorType === "permission"
                 width: parent.width
                 implicitHeight: cmdText.implicitHeight + Style.space(12)
-                color: Qt.rgba(0, 0, 0, 0.4)
+                color: Util.alpha(Commons.Color.background, 0.55)
+                border.width: 1
+                border.color: Util.alpha(root.fg, 0.12)
                 radius: Style.cornerRadius
 
                 Text {
@@ -411,7 +580,7 @@ Panel {
                   anchors.fill: parent
                   anchors.margins: Style.space(6)
                   wrapMode: Text.WrapAnywhere
-                  font.family: "monospace"
+                  font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                   color: root.themePalette.green || root.themeAccent
                   text: root.errorType === "not_installed"
@@ -433,545 +602,322 @@ Panel {
             }
           }
 
-          // ==========================================
-          // TEXT TABS: Overview | Live Activity | Usage History
-          // (3 equal sections: 33.33% each, centered labels and indicators)
-          // ==========================================
-          Row {
-            id: tabsRow
+          // ---------- Segmented Tab Pill Bar ----------
+          BorderSurface {
+            id: tabsContainer
             width: parent.width
-            spacing: 0
+            implicitHeight: Style.space(36)
+            color: root.cardBg
+            radius: Style.cornerRadius
+            borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
 
-            // Tab 0: Overview
-            Item {
-              id: tab0
-              width: Math.floor(parent.width / 3)
-              height: Style.space(28)
+            Row {
+              id: tabsRow
+              anchors.fill: parent
+              anchors.margins: Style.space(3)
+              spacing: Style.space(3)
 
-              Text {
-                id: tab0Txt
-                textFormat: Text.PlainText
-                text: "Overview"
-                color: root.currentTab === 0 ? root.themeAccent : (tab0Area.containsMouse ? root.fg : root.dimFg)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: root.currentTab === 0
-                anchors.top: parent.top
-                anchors.horizontalCenter: parent.horizontalCenter
-              }
+              Repeater {
+                model: root.tabItems
 
-              Rectangle {
-                visible: root.currentTab === 0
-                anchors.bottom: parent.bottom
-                anchors.left: parent.left
-                anchors.right: parent.right
-                height: 2
-                color: root.themeAccent
-              }
+                delegate: BorderSurface {
+                  id: tabDelegate
+                  required property var modelData
+                  required property int index
 
-              MouseArea {
-                id: tab0Area
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.currentTab = 0
-              }
-            }
+                  readonly property bool isActive: root.currentTab === tabDelegate.modelData.tabIndex
+                  readonly property int baseWidth: Math.floor((tabsRow.width - Style.space(6)) / 3)
 
-            // Tab 1: Live Activity
-            Item {
-              id: tab1
-              width: Math.floor(parent.width / 3)
-              height: Style.space(28)
+                  width: tabDelegate.index < 2
+                    ? tabDelegate.baseWidth
+                    : (tabsRow.width - Style.space(6) - 2 * tabDelegate.baseWidth)
+                  height: tabsRow.height
+                  radius: Math.max(0, Style.cornerRadius - Style.space(2))
+                  clip: true
+                  color: tabDelegate.isActive
+                    ? Util.alpha(root.themeAccent, 0.22)
+                    : (tabArea.containsMouse ? Util.alpha(root.fg, 0.05) : "transparent")
+                  borderSpec: tabDelegate.isActive
+                    ? Border.flat(Util.alpha(root.themeAccent, 0.6), Math.max(1, Style.space(1)))
+                    : Border.none()
 
-              Text {
-                id: tab1Txt
-                textFormat: Text.PlainText
-                text: "Live Activity"
-                color: root.currentTab === 1 ? root.themeAccent : (tab1Area.containsMouse ? root.fg : root.dimFg)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: root.currentTab === 1
-                anchors.top: parent.top
-                anchors.horizontalCenter: parent.horizontalCenter
-              }
-
-              Rectangle {
-                visible: root.currentTab === 1
-                anchors.bottom: parent.bottom
-                anchors.left: parent.left
-                anchors.right: parent.right
-                height: 2
-                color: root.themeAccent
-              }
-
-              MouseArea {
-                id: tab1Area
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.currentTab = 1
-              }
-            }
-
-            // Tab 2: Usage History
-            Item {
-              id: tab2
-              width: parent.width - tab0.width - tab1.width
-              height: Style.space(28)
-
-              Text {
-                id: tab2Txt
-                textFormat: Text.PlainText
-                text: "Usage History"
-                color: root.currentTab === 2 ? root.themeAccent : (tab2Area.containsMouse ? root.fg : root.dimFg)
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.body
-                font.bold: root.currentTab === 2
-                anchors.top: parent.top
-                anchors.horizontalCenter: parent.horizontalCenter
-              }
-
-              Rectangle {
-                visible: root.currentTab === 2
-                anchors.bottom: parent.bottom
-                anchors.left: parent.left
-                anchors.right: parent.right
-                height: 2
-                color: root.themeAccent
-              }
-
-              MouseArea {
-                id: tab2Area
-                anchors.fill: parent
-                hoverEnabled: true
-                cursorShape: Qt.PointingHandCursor
-                onClicked: root.currentTab = 2
-              }
-            }
-          }
-
-          PanelSeparator { width: parent.width }
-
-          // ==========================================
-          // TAB 0: OVERVIEW CONTENT
-          // (Unified Apps List: Upload on left, Download on far right)
-          // ==========================================
-          Column {
-            visible: root.currentTab === 0
-            width: parent.width
-            spacing: Style.space(8)
-
-            // Column Headers
-            Item {
-              width: parent.width
-              implicitHeight: Style.space(18)
-
-              Text {
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Application"
-                color: root.dimFg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                anchors.right: ovDownHeader.left
-                anchors.rightMargin: Style.space(16)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↑ Upload"
-                color: root.upAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                id: ovDownHeader
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↓ Download"
-                color: root.downAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-            }
-
-            Text {
-              visible: !root.overviewApps || root.overviewApps.length === 0
-              textFormat: Text.PlainText
-              width: parent.width
-              text: "No network activity recorded yet today."
-              color: root.dimFg
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            Repeater {
-              model: root.overviewApps
-
-              delegate: BorderSurface {
-                id: ovDelegate
-                required property var modelData
-                width: column.width
-                implicitHeight: Style.space(34)
-                color: root.cardBg
-                radius: Style.cornerRadius
-                borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
-
-                Item {
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  anchors.verticalCenter: parent.verticalCenter
-                  height: ovName.implicitHeight
-
-                  Text {
-                    id: ovName
-                    textFormat: Text.PlainText
-                    anchors.left: parent.left
-                    anchors.right: ovUpCol.left
-                    anchors.rightMargin: Style.space(12)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: ovDelegate.modelData.name
-                    color: root.fg
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    font.bold: true
-                    elide: Text.ElideRight
-                  }
-
-                  // Upload column (left/middle)
-                  Item {
-                    id: ovUpCol
-                    anchors.right: ovDownCol.left
-                    anchors.rightMargin: Style.space(16)
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatBytes(ovDelegate.modelData.up)
-                      color: root.upAccent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
+                  Rectangle {
+                    visible: tabDelegate.isActive
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    width: Math.round(parent.width * 0.56)
+                    height: Math.max(2, Style.space(2))
+                    gradient: Gradient {
+                      orientation: Gradient.Horizontal
+                      GradientStop { position: 0.0; color: "transparent" }
+                      GradientStop { position: 0.5; color: root.themeAccent }
+                      GradientStop { position: 1.0; color: "transparent" }
                     }
                   }
 
-                  // Download column (far right)
-                  Item {
-                    id: ovDownCol
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
+                  Row {
+                    anchors.centerIn: parent
+                    spacing: Style.space(5)
 
                     Text {
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatBytes(ovDelegate.modelData.down)
-                      color: root.downAccent
+                      textFormat: Text.PlainText
+                      text: tabDelegate.modelData.icon
+                      color: tabDelegate.isActive ? root.fg : (tabArea.containsMouse ? root.fg : root.dimFg)
                       font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: true
+                      font.pixelSize: Style.font.bodySmall
                     }
+
+                    Text {
+                      anchors.verticalCenter: parent.verticalCenter
+                      textFormat: Text.PlainText
+                      text: tabDelegate.modelData.label
+                      color: tabDelegate.isActive ? root.fg : (tabArea.containsMouse ? root.fg : root.dimFg)
+                      font.family: root.fontFamily
+                      font.pixelSize: Style.font.bodySmall
+                      font.bold: tabDelegate.isActive
+                    }
+                  }
+
+                  MouseArea {
+                    id: tabArea
+                    anchors.fill: parent
+                    hoverEnabled: true
+                    cursorShape: Qt.PointingHandCursor
+                    onClicked: root.currentTab = tabDelegate.modelData.tabIndex
                   }
                 }
               }
             }
           }
+        }
 
-          // ==========================================
-          // TAB 1: LIVE ACTIVITY CONTENT
-          // (Real-time speed: Upload on left, Download on far right, NO Total)
-          // ==========================================
-          Column {
-            visible: root.currentTab === 1
-            width: parent.width
-            spacing: Style.space(8)
+        // ---------- Outer List Container (Fixed Column Headers + Scrollable Rows) ----------
+        BorderSurface {
+        id: tableContainer
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: topSection.bottom
+        anchors.topMargin: Style.space(10)
+        anchors.bottom: parent.bottom
+        color: root.cardBg
+        radius: Style.cornerRadius
+        borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
 
-            // Column Headers
-            Item {
-              width: parent.width
-              implicitHeight: Style.space(18)
+        // Column Headers
+        Item {
+          id: tableHeaderBox
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: parent.top
+          anchors.margins: Style.space(8)
+          implicitHeight: Style.space(22)
 
-              Text {
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Application"
-                color: root.dimFg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                anchors.right: liveDownHeader.left
-                anchors.rightMargin: Style.space(16)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↑ Upload"
-                color: root.upAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                id: liveDownHeader
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↓ Download"
-                color: root.downAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-            }
-
-            Text {
-              visible: !root.currentApps || root.currentApps.length === 0
-              textFormat: Text.PlainText
-              width: parent.width
-              text: "No active network transfers at the moment."
-              color: root.dimFg
-              font.family: root.fontFamily
-              font.pixelSize: Style.font.caption
-            }
-
-            Repeater {
-              model: root.currentApps
-
-              delegate: BorderSurface {
-                id: liveDelegate
-                required property var modelData
-                width: column.width
-                implicitHeight: Style.space(34)
-                color: root.cardBg
-                radius: Style.cornerRadius
-                borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
-
-                Item {
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  anchors.verticalCenter: parent.verticalCenter
-                  height: curName.implicitHeight
-
-                  Text {
-                    id: curName
-                    textFormat: Text.PlainText
-                    anchors.left: parent.left
-                    anchors.right: liveUpCol.left
-                    anchors.rightMargin: Style.space(12)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: liveDelegate.modelData.name
-                    color: root.fg
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    font.bold: true
-                    elide: Text.ElideRight
-                  }
-
-                  // Upload Speed column (left/middle)
-                  Item {
-                    id: liveUpCol
-                    anchors.right: liveDownCol.left
-                    anchors.rightMargin: Style.space(16)
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatSpeed(liveDelegate.modelData.up_bps)
-                      color: root.upAccent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                    }
-                  }
-
-                  // Download Speed column (far right)
-                  Item {
-                    id: liveDownCol
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
-
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatSpeed(liveDelegate.modelData.down_bps)
-                      color: root.downAccent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: true
-                    }
-                  }
-                }
-              }
-            }
+          Text {
+            anchors.left: parent.left
+            anchors.leftMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            textFormat: Text.PlainText
+            text: root.currentTab === 2 ? "Date" : "Application"
+            color: root.dimFg
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
           }
 
-          // ==========================================
-          // TAB 2: USAGE HISTORY CONTENT
-          // (Upload on left, Download on far right)
-          // ==========================================
+          Text {
+            anchors.right: tableDownHeader.left
+            anchors.rightMargin: Style.space(10)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(82)
+            horizontalAlignment: Text.AlignRight
+            textFormat: Text.PlainText
+            text: "↑ Upload"
+            color: root.upAccent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+
+          Text {
+            id: tableDownHeader
+            anchors.right: parent.right
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(82)
+            horizontalAlignment: Text.AlignRight
+            textFormat: Text.PlainText
+            text: "↓ Download"
+            color: root.downAccent
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+
+        Rectangle {
+          id: tableDivider
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: tableHeaderBox.bottom
+          anchors.topMargin: Style.space(6)
+          anchors.leftMargin: Style.space(8)
+          anchors.rightMargin: Style.space(8)
+          height: 1
+          color: Util.alpha(root.fg, 0.08)
+        }
+
+        Flickable {
+          id: tableFlick
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.top: tableDivider.bottom
+          anchors.bottom: parent.bottom
+          anchors.topMargin: Style.space(6)
+          anchors.leftMargin: Style.space(8)
+          anchors.rightMargin: Style.space(8)
+          anchors.bottomMargin: Style.space(8)
+          contentWidth: width
+          contentHeight: tableRowsCol.implicitHeight
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          flickableDirection: Flickable.VerticalFlick
+          interactive: contentHeight > height
+
+          ScrollBar.vertical: ScrollBar {
+            policy: ScrollBar.AsNeeded
+          }
+
           Column {
-            visible: root.currentTab === 2
-            width: parent.width
-            spacing: Style.space(8)
-
-            // Column Headers
-            Item {
-              width: parent.width
-              implicitHeight: Style.space(18)
-
-              Text {
-                anchors.left: parent.left
-                anchors.leftMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                text: "Date"
-                color: root.dimFg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                anchors.right: histDownHeader.left
-                anchors.rightMargin: Style.space(16)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↑ Upload"
-                color: root.upAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-
-              Text {
-                id: histDownHeader
-                anchors.right: parent.right
-                anchors.rightMargin: Style.space(10)
-                anchors.verticalCenter: parent.verticalCenter
-                width: Style.space(85)
-                horizontalAlignment: Text.AlignRight
-                text: "↓ Download"
-                color: root.downAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
-              }
-            }
+            id: tableRowsCol
+            width: tableFlick.width
+            spacing: Style.space(6)
 
             Text {
-              visible: !root.daysHistory || root.daysHistory.length === 0
+              visible: !root.activeRows || root.activeRows.length === 0
               textFormat: Text.PlainText
               width: parent.width
-              text: "No historical usage data recorded yet."
+              leftPadding: Style.space(8)
+              topPadding: Style.space(6)
+              bottomPadding: Style.space(6)
+              text: root.currentTab === 0
+                ? "No network activity recorded yet today."
+                : (root.currentTab === 1
+                    ? "No active network transfers at the moment."
+                    : "No historical usage data recorded yet.")
               color: root.dimFg
               font.family: root.fontFamily
               font.pixelSize: Style.font.caption
             }
 
             Repeater {
-              model: root.daysHistory
+              model: root.activeRows
 
               delegate: BorderSurface {
-                id: histDelegate
+                id: rowDelegate
                 required property var modelData
-                width: column.width
-                implicitHeight: Style.space(34)
-                color: root.cardBg
-                radius: Style.cornerRadius
-                borderSpec: Border.flat(root.cardBorder, Math.max(1, Style.space(1)))
+                readonly property bool isHistoryTab: root.currentTab === 2
+                readonly property bool isLiveTab: root.currentTab === 1
+                readonly property bool isTodayRow: rowDelegate.isHistoryTab && rowDelegate.modelData.is_today === true
 
-                Item {
-                  anchors.left: parent.left
-                  anchors.right: parent.right
-                  anchors.leftMargin: Style.space(10)
-                  anchors.rightMargin: Style.space(10)
-                  anchors.verticalCenter: parent.verticalCenter
-                  height: dayDateText.implicitHeight
+                width: tableRowsCol.width
+                  implicitHeight: Style.space(36)
+                  color: Util.alpha(root.fg, 0.03)
+                  radius: Math.max(0, Style.cornerRadius - Style.space(2))
+                  borderSpec: Border.flat(Util.alpha(root.fg, 0.07), Math.max(1, Style.space(1)))
 
-                  Text {
-                    id: dayDateText
-                    textFormat: Text.PlainText
-                    anchors.left: parent.left
-                    anchors.right: histUpCol.left
-                    anchors.rightMargin: Style.space(12)
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: Model.formatDate(histDelegate.modelData.date, histDelegate.modelData.is_today)
-                    color: root.fg
-                    font.family: root.fontFamily
-                    font.pixelSize: Style.font.body
-                    font.bold: histDelegate.modelData.is_today === true
-                    elide: Text.ElideRight
-                  }
-
-                  // Upload column (left/middle)
                   Item {
-                    id: histUpCol
-                    anchors.right: histDownCol.left
-                    anchors.rightMargin: Style.space(16)
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
+                    anchors.fill: parent
+                    anchors.leftMargin: Style.space(8)
+                    anchors.rightMargin: Style.space(8)
 
-                    Text {
-                      textFormat: Text.PlainText
-                      anchors.right: parent.right
+                    BorderSurface {
+                      id: rowIconBadge
+                      anchors.left: parent.left
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatBytes(histDelegate.modelData.up)
-                      color: root.upAccent
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
+                      width: Style.space(24)
+                      height: Style.space(24)
+                      radius: Math.min(Style.cornerRadius, Style.space(6))
+                      color: rowDelegate.isTodayRow
+                        ? Util.alpha(root.themeAccent, 0.16)
+                        : Util.alpha(root.fg, 0.06)
+                      borderSpec: Border.flat(
+                        rowDelegate.isTodayRow
+                          ? Util.alpha(root.themeAccent, 0.35)
+                          : Util.alpha(root.fg, 0.10),
+                        Math.max(1, Style.space(1))
+                      )
+
+                      Text {
+                        anchors.centerIn: parent
+                        textFormat: Text.PlainText
+                        text: rowDelegate.isHistoryTab
+                          ? Model.dateIconGlyph()
+                          : Model.appIconGlyph(rowDelegate.modelData.name)
+                        color: rowDelegate.isTodayRow ? root.themeAccent : root.fg
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                      }
                     }
-                  }
-
-                  // Download column (far right)
-                  Item {
-                    id: histDownCol
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    width: Style.space(85)
-                    height: parent.height
 
                     Text {
+                      id: rowName
                       textFormat: Text.PlainText
-                      anchors.right: parent.right
+                      anchors.left: rowIconBadge.right
+                      anchors.leftMargin: Style.space(8)
+                      anchors.right: rowUpCol.left
+                      anchors.rightMargin: Style.space(8)
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatBytes(histDelegate.modelData.down)
-                      color: root.downAccent
+                      text: rowDelegate.isHistoryTab
+                        ? Model.formatDate(rowDelegate.modelData.date, rowDelegate.modelData.is_today)
+                        : String(rowDelegate.modelData.name || "")
+                      color: root.fg
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
-                      font.bold: true
+                      font.bold: rowDelegate.isTodayRow
+                      elide: Text.ElideRight
+                    }
+
+                    Item {
+                      id: rowUpCol
+                      anchors.right: rowDownCol.left
+                      anchors.rightMargin: Style.space(10)
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Style.space(82)
+                      height: parent.height
+
+                      Text {
+                        textFormat: Text.PlainText
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "↑ " + (rowDelegate.isLiveTab
+                          ? Model.formatSpeed(rowDelegate.modelData.up_bps)
+                          : Model.formatBytes(rowDelegate.modelData.up))
+                        color: root.upAccent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                      }
+                    }
+
+                    Item {
+                      id: rowDownCol
+                      anchors.right: parent.right
+                      anchors.verticalCenter: parent.verticalCenter
+                      width: Style.space(82)
+                      height: parent.height
+
+                      Text {
+                        textFormat: Text.PlainText
+                        anchors.right: parent.right
+                        anchors.verticalCenter: parent.verticalCenter
+                        text: "↓ " + (rowDelegate.isLiveTab
+                          ? Model.formatSpeed(rowDelegate.modelData.down_bps)
+                          : Model.formatBytes(rowDelegate.modelData.down))
+                        color: root.downAccent
+                        font.family: root.fontFamily
+                        font.pixelSize: Style.font.bodySmall
+                        font.bold: true
+                      }
                     }
                   }
                 }
@@ -982,4 +928,3 @@ Panel {
       }
     }
   }
-}
