@@ -30,6 +30,7 @@ Panel {
   readonly property string errorType: root.hostWidget ? root.hostWidget.errorType : ""
   readonly property string warningMessage: root.hostWidget ? root.hostWidget.warningMessage : ""
   readonly property string binaryPath: (root.hostWidget && root.hostWidget.binaryPath) ? root.hostWidget.binaryPath : "/usr/bin/bandwhich"
+  readonly property bool broadCapabilityGrant: root.hostWidget ? Boolean(root.hostWidget.broadCapabilityGrant) : false
   readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
   readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
   readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
@@ -607,37 +608,68 @@ Panel {
             }
           }
 
-          // ---------- Recovery Warning Banner ----------
+          // ---------- Recovery / Security Warning Banner ----------
           BorderSurface {
-            visible: root.status !== "error" && root.warningMessage !== ""
+            visible: root.status !== "error" && (root.warningMessage !== "" || root.broadCapabilityGrant)
             width: parent.width
-            implicitHeight: warnCol.implicitHeight + Style.space(12)
+            implicitHeight: warnBoxCol.implicitHeight + Style.space(12)
             color: Util.alpha(root.upAccent, 0.10)
             borderSpec: Border.flat(Util.alpha(root.upAccent, 0.35), Math.max(1, Style.space(1)))
             radius: Style.cornerRadius
 
-            Row {
-              id: warnCol
+            Column {
+              id: warnBoxCol
               anchors.fill: parent
               anchors.margins: Style.space(6)
               spacing: Style.space(6)
-              Text {
-                id: warnIcon
-                textFormat: Text.PlainText
-                text: "!"
-                color: root.upAccent
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
-                font.bold: true
+
+              Row {
+                id: warnCol
+                width: parent.width
+                spacing: Style.space(6)
+                Text {
+                  id: warnIcon
+                  textFormat: Text.PlainText
+                  text: "!"
+                  color: root.upAccent
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  font.bold: true
+                }
+                Text {
+                  textFormat: Text.PlainText
+                  width: Math.max(80, warnCol.width - warnIcon.implicitWidth - warnCol.spacing)
+                  wrapMode: Text.Wrap
+                  text: root.warningMessage !== ""
+                    ? root.warningMessage
+                    : (root.binaryPath + " retains broad world-executable permissions with capture capabilities. Restrict execution to the bandwhich group:")
+                  color: root.fg
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
-              Text {
-                textFormat: Text.PlainText
-                width: Math.max(80, warnCol.width - warnIcon.implicitWidth - warnCol.spacing)
-                wrapMode: Text.Wrap
-                text: root.warningMessage
-                color: root.fg
-                font.family: root.fontFamily
-                font.pixelSize: Style.font.caption
+
+              Rectangle {
+                visible: root.broadCapabilityGrant
+                width: parent.width
+                implicitHeight: restrictCmdText.implicitHeight + Style.space(10)
+                color: Util.alpha(Commons.Color.background, 0.55)
+                border.width: 1
+                border.color: Util.alpha(root.fg, 0.12)
+                radius: Style.cornerRadius
+
+                Text {
+                  id: restrictCmdText
+                  textFormat: Text.PlainText
+                  anchors.fill: parent
+                  anchors.margins: Style.space(5)
+                  wrapMode: Text.WrapAnywhere
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                  color: root.themePalette.green || root.themeAccent
+                  text: "sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
+                    + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
+                }
               }
             }
           }

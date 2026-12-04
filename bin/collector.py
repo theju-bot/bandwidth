@@ -1503,11 +1503,43 @@ def resolve_bandwhich_binary(candidates=TRUSTED_BANDWHICH_PATHS, stat_fn=os.lsta
     return None
 
 
+def _broad_grant_warning_message(bandwhich_path: str) -> str:
+    return (
+        f"{bandwhich_path} retains broad world-executable permissions with capture capabilities. "
+        "Restrict execution to the bandwhich group: "
+        f"sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
+        f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path}"
+    )
+
+
+def _binary_has_broad_privilege(bandwhich_path: str, stat_fn=os.lstat, xattr_fn=None) -> bool:
+    """Return True when bandwhich_path is world-accessible (mode & 0o007) with file caps or setuid."""
+    try:
+        st = stat_fn(bandwhich_path)
+    except OSError:
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if (st.st_mode & 0o007) == 0:
+        return False
+    if (st.st_mode & stat.S_ISUID) != 0:
+        return True
+    if xattr_fn is None:
+        xattr_fn = getattr(os, "getxattr", None)
+    if xattr_fn is None:
+        return False
+    try:
+        return bool(xattr_fn(bandwhich_path, "security.capability"))
+    except OSError:
+        return False
+
+
 def check_bandwhich(
     probe=False,
     candidates=TRUSTED_BANDWHICH_PATHS,
     stat_fn=os.lstat,
     run_fn=subprocess.run,
+    xattr_fn=None,
 ):
     bandwhich_path = resolve_bandwhich_binary(candidates=candidates, stat_fn=stat_fn)
     if not bandwhich_path:
@@ -1516,7 +1548,16 @@ def check_bandwhich(
             "not_installed",
             "bandwhich is not installed in a trusted root-owned system path (/usr/bin/bandwhich). Please install it (e.g. sudo pacman -S bandwhich).",
         )
+
+    broad_warning = (
+        _broad_grant_warning_message(bandwhich_path)
+        if _binary_has_broad_privilege(bandwhich_path, stat_fn=stat_fn, xattr_fn=xattr_fn)
+        else ""
+    )
+
     if not probe:
+        if broad_warning:
+            return True, "warning", broad_warning
         return True, "", ""
 
     try:
@@ -1534,10 +1575,14 @@ def check_bandwhich(
             detail = stderr_text[:512] if stderr_text else f"bandwhich exited with code {proc.returncode}"
             return False, "error", detail
     except subprocess.TimeoutExpired:
+        if broad_warning:
+            return True, "warning", broad_warning
         return True, "", ""
     except Exception as e:
         return False, "error", str(e)
 
+    if broad_warning:
+        return True, "warning", broad_warning
     return True, "", ""
 
 
@@ -1687,6 +1732,8 @@ def run_daemon():
         while not stop_requested:
             ok, err_type, err_msg = check_bandwhich(probe=True)
             if ok:
+                if err_type == "warning" and err_msg:
+                    sys.stderr.write(f"Warning: {err_msg}\n")
                 break
             if state is None:
                 state = load_state(dir_fd=state_dir_fd)
@@ -1978,7 +2025,16 @@ def run_daemon():
             pass
 
 
-def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", binary_path="", now=None):
+def build_status_payload(
+    state,
+    ok=True,
+    err_type="",
+    err_msg="",
+    warning="",
+    binary_path="",
+    broad_capability_grant=False,
+    now=None,
+):
     try:
         safe_state = sanitize_state(dict(state)) if isinstance(state, dict) else _build_default_state()
     except ValueError:
@@ -1990,10 +2046,14 @@ def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", bi
     status_val = safe_state.get("status", "ok")
     error_val = safe_state.get("error", "")
     error_type_val = safe_state.get("error_type", "")
+    warning_val = warning or ""
     if not ok:
         status_val = "error"
         error_val = err_msg
         error_type_val = err_type
+    elif warning_val or broad_capability_grant:
+        if status_val == "ok":
+            status_val = "warning"
 
     apps_raw = safe_state.get("apps", {})
     apps_down_sum = sum(a.get("down", 0) for a in apps_raw.values())
@@ -2075,7 +2135,8 @@ def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", bi
         "status": status_val,
         "error": error_val,
         "error_type": error_type_val,
-        "warning": warning or "",
+        "warning": warning_val,
+        "broad_capability_grant": bool(broad_capability_grant),
         "binary_path": binary_path or "",
         "overview_apps": all_apps[:20],
         "current_apps": current_apps,
@@ -2090,8 +2151,6 @@ def run_status():
     except OSError as e:
         sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
         sys.exit(1)
-    if recovery_warning:
-        sys.stderr.write(f"Warning: {recovery_warning}\n")
 
     try:
         bandwhich_path = resolve_bandwhich_binary() or ""
@@ -2106,13 +2165,20 @@ def run_status():
         except OSError:
             pass
 
+    broad_grant = ok and err_type == "warning" and bool(err_msg)
+    warnings = [w for w in (recovery_warning, err_msg if broad_grant else "") if w]
+    combined_warning = " | ".join(warnings)
+    if combined_warning:
+        sys.stderr.write(f"Warning: {combined_warning}\n")
+
     result = build_status_payload(
         state,
         ok=ok,
-        err_type=err_type,
-        err_msg=err_msg,
-        warning=recovery_warning or "",
+        err_type=err_type if not ok else "",
+        err_msg=err_msg if not ok else "",
+        warning=combined_warning,
         binary_path=bandwhich_path,
+        broad_capability_grant=broad_grant,
     )
     print(json.dumps(result))
 
@@ -2651,7 +2717,7 @@ def run_self_check():
             assert LEGACY_OVERSIZED_WARNING in huge_status_res.stderr
             huge_status_json = json.loads(huge_status_res.stdout)
             assert huge_status_json["today_down"] == expected_down
-            assert huge_status_json["warning"] == LEGACY_OVERSIZED_WARNING
+            assert LEGACY_OVERSIZED_WARNING in huge_status_json["warning"]
             assert not os.path.lexists(huge_cli_state / MIGRATION_MARKER)
 
             huge_daemon_proc = subprocess.Popen(
@@ -2674,7 +2740,7 @@ def run_self_check():
                 assert status_during_daemon.returncode == 0, status_during_daemon.stderr
                 during_json = json.loads(status_during_daemon.stdout)
                 assert during_json["today_down"] >= expected_down
-                assert during_json["warning"] == LEGACY_OVERSIZED_WARNING
+                assert LEGACY_OVERSIZED_WARNING in during_json["warning"]
             finally:
                 huge_daemon_proc.terminate()
                 _d_out, huge_d_err = huge_daemon_proc.communicate(timeout=5)
@@ -2694,7 +2760,7 @@ def run_self_check():
             assert fixed_status_res.returncode == 0, fixed_status_res.stderr
             fixed_json = json.loads(fixed_status_res.stdout)
             assert fixed_json["today_down"] >= expected_down
-            assert fixed_json["warning"] == ""
+            assert LEGACY_OVERSIZED_WARNING not in fixed_json["warning"]
             assert (huge_cli_state / MIGRATION_MARKER).is_file()
             assert json.loads((huge_cli_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
                 "2025-12-31": {"down": 100, "up": 200, "total": 300}
@@ -3164,6 +3230,44 @@ def run_self_check():
         assert "setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /trusted/bw" in em_perm
         assert em_perm.index("chmod 750 /trusted/bw") < em_perm.index("setcap ")
         assert build_status_payload({}, binary_path="/usr/bin/bandwhich")["binary_path"] == "/usr/bin/bandwhich"
+
+        # Broad grant detection: 0o755 + file capability or setuid must surface warning, while 0o750 is clean
+        ok_broad, et_broad, em_broad = check_bandwhich(
+            probe=True,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0),
+            run_fn=lambda *a, **kw: _ProcRes(0, ""),
+            xattr_fn=lambda _p, _attr: b"\x01\x00\x00\x02",
+        )
+        assert ok_broad is True and et_broad == "warning" and "chmod 750 /trusted/bw" in em_broad
+
+        ok_broad_ro, et_broad_ro, _ = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0),
+            xattr_fn=lambda _p, _attr: b"\x01\x00\x00\x02",
+        )
+        assert ok_broad_ro is True and et_broad_ro == "warning"
+
+        ok_restricted, et_restricted, em_restricted = check_bandwhich(
+            probe=True,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o750, uid=0),
+            run_fn=lambda *a, **kw: _ProcRes(0, ""),
+            xattr_fn=lambda _p, _attr: b"\x01\x00\x00\x02",
+        )
+        assert ok_restricted is True and et_restricted == "" and em_restricted == ""
+
+        ok_suid_broad, et_suid_broad, _ = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o4755, uid=0),
+            xattr_fn=lambda _p, _attr: b"",
+        )
+        assert ok_suid_broad is True and et_suid_broad == "warning"
+
+        warn_payload = build_status_payload({}, ok=True, warning=em_broad, broad_capability_grant=True, binary_path="/trusted/bw")
+        assert warn_payload["status"] == "warning" and warn_payload["broad_capability_grant"] is True
 
         ok_err, et_err, em_err = check_bandwhich(
             probe=True,

@@ -38,6 +38,7 @@ Ui.BarWidget {
   property string errorType: ""
   property string warningMessage: ""
   property string binaryPath: ""
+  property bool broadCapabilityGrant: false
   property var overviewApps: []
   property var currentApps: []
   property var daysHistory: []
@@ -133,6 +134,7 @@ Ui.BarWidget {
     root.errorMessage = d.error || ""
     root.warningMessage = d.warning || ""
     root.binaryPath = d.binary_path || ""
+    root.broadCapabilityGrant = Boolean(d.broad_capability_grant)
     if (root.status === "error") {
       root.errorType = d.error_type || (root.errorMessage.indexOf("not installed") !== -1 ? "not_installed" : "error")
     } else {
