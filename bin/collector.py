@@ -152,6 +152,38 @@ def _verify_non_symlink_state_paths(state_path: Path):
         raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
 
 
+def _open_migrate_lock(parent_fd: int, state_name: str) -> int:
+    """Open and exclusively lock .{state_name}.migrate.lock under a verified parent_fd."""
+    if not state_name or state_name in (".", ".."):
+        raise OSError(errno.EINVAL, "Invalid state directory name", state_name)
+    lock_name = f".{state_name}.migrate.lock"
+    try:
+        st_existing = os.lstat(lock_name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st_existing.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlinked migration lock", lock_name)
+        if not stat.S_ISREG(st_existing.st_mode):
+            raise OSError(errno.EINVAL, "Migration lock is not a regular file", lock_name)
+    except FileNotFoundError:
+        pass
+
+    lock_fd = os.open(
+        lock_name,
+        os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=parent_fd,
+    )
+    try:
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "Migration lock is not a regular file", lock_name)
+        os.fchmod(lock_fd, 0o600)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        return lock_fd
+    except Exception:
+        os.close(lock_fd)
+        raise
+
+
 def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
     """Safely create state_dir (0o700) if absent and return a verified O_NOFOLLOW dir_fd."""
     state_path = Path(state_dir)
@@ -169,10 +201,19 @@ def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
             if stat.S_ISLNK(st_child.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
         except FileNotFoundError:
+            lock_fd = _open_migrate_lock(parent_fd, state_path.name)
             try:
-                os.mkdir(state_path.name, 0o700, dir_fd=parent_fd)
-            except FileExistsError:
-                pass
+                try:
+                    st_child = os.lstat(state_path.name, dir_fd=parent_fd)
+                    if stat.S_ISLNK(st_child.st_mode):
+                        raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+                except FileNotFoundError:
+                    try:
+                        os.mkdir(state_path.name, 0o700, dir_fd=parent_fd)
+                    except FileExistsError:
+                        pass
+            finally:
+                os.close(lock_fd)
         dir_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
         try:
             os.fchmod(dir_fd, 0o700)
@@ -184,28 +225,25 @@ def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
         os.close(parent_fd)
 
 
-def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=None):
-    """Migrate legacy state via a 0o700 staging directory and atomic rename."""
-    legacy_path = Path(legacy_dir)
-    state_path = Path(state_dir)
-    _verify_non_symlink_state_paths(state_path)
-
-    if os.path.lexists(state_path):
+def _migrate_legacy_state_locked(legacy_path: Path, state_path: Path, parent_fd: int, _post_stage_hook=None):
+    """Migrate legacy_path into state_path via 0o700 staging and atomic rename while lock is held."""
+    try:
+        st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
+        if stat.S_ISLNK(st_dest.st_mode):
+            raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
         return
+    except FileNotFoundError:
+        pass
+
     if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
         return
 
     src_root_fd = None
     dst_root_fd = None
-    parent_fd = None
     staging_path = None
     stack = []
     try:
         src_root_fd = _open_dir_nofollow(legacy_path)
-        if not os.path.lexists(state_path.parent):
-            os.makedirs(state_path.parent, mode=0o700, exist_ok=True)
-        _verify_non_symlink_state_paths(state_path)
-        parent_fd = _open_dir_nofollow(state_path.parent)
 
         staging_str = tempfile.mkdtemp(
             prefix=f".{state_path.name}.migrate.",
@@ -282,10 +320,13 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
         if _post_stage_hook is not None:
             _post_stage_hook(staging_path, state_path)
 
-        if os.path.lexists(state_path):
-            if state_path.is_symlink():
+        try:
+            st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st_dest.st_mode):
                 raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
             return
+        except FileNotFoundError:
+            pass
 
         try:
             os.rename(staging_path.name, state_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
@@ -296,7 +337,7 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
                 return
             raise
     finally:
-        for fd in (src_root_fd, dst_root_fd, parent_fd):
+        for fd in (src_root_fd, dst_root_fd):
             if fd is not None:
                 try:
                     os.close(fd)
@@ -313,14 +354,77 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
             shutil.rmtree(staging_path, ignore_errors=True)
 
 
-def init_state_dir(state_dir: Path, legacy_dir: Path):
-    """Ensure existing real state_dir is owner-only, or migrate from real legacy_dir."""
+def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=None):
+    """Migrate legacy state via a 0o700 staging directory and atomic rename under a shared lock."""
+    legacy_path = Path(legacy_dir)
     state_path = Path(state_dir)
     _verify_non_symlink_state_paths(state_path)
+
     if os.path.lexists(state_path):
-        enforce_private_permissions(state_path)
-    else:
-        migrate_legacy_state(legacy_dir, state_path)
+        if state_path.is_symlink():
+            raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+        return
+    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
+        return
+
+    if not os.path.lexists(state_path.parent):
+        os.makedirs(state_path.parent, mode=0o700, exist_ok=True)
+    _verify_non_symlink_state_paths(state_path)
+
+    parent_fd = _open_dir_nofollow(state_path.parent)
+    lock_fd = None
+    try:
+        lock_fd = _open_migrate_lock(parent_fd, state_path.name)
+        _verify_non_symlink_state_paths(state_path)
+        _migrate_legacy_state_locked(
+            legacy_path,
+            state_path,
+            parent_fd,
+            _post_stage_hook=_post_stage_hook,
+        )
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
+
+
+def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None):
+    """Ensure existing real state_dir is owner-only, or migrate from real legacy_dir under lock."""
+    state_path = Path(state_dir)
+    _verify_non_symlink_state_paths(state_path)
+
+    parent_path = state_path.parent
+    if not os.path.lexists(parent_path):
+        os.makedirs(parent_path, mode=0o700, exist_ok=True)
+    _verify_non_symlink_state_paths(state_path)
+
+    parent_fd = _open_dir_nofollow(parent_path)
+    lock_fd = None
+    try:
+        lock_fd = _open_migrate_lock(parent_fd, state_path.name)
+        _verify_non_symlink_state_paths(state_path)
+        try:
+            st_dest = os.lstat(state_path.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st_dest.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+            enforce_private_permissions(state_path)
+        except FileNotFoundError:
+            _migrate_legacy_state_locked(
+                Path(legacy_dir),
+                state_path,
+                parent_fd,
+                _post_stage_hook=_post_stage_hook,
+            )
+    finally:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        os.close(parent_fd)
 
 # Known local proxy and tunnel daemons that forward other applications' traffic.
 # Counting both the client application and the local proxy core causes double-counting
@@ -1607,7 +1711,8 @@ def run_self_check():
         migrate_legacy_state(legacy_dir, race_dest, _post_stage_hook=_simulate_winner)
         assert (race_dest / "winner.txt").read_text(encoding="utf-8") == "winner"
         assert not (race_dest / "stats.json").exists()
-        assert not [p for p in race_parent.iterdir() if ".migrate." in p.name]
+        assert not [p for p in race_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
+        assert stat.S_IMODE((race_parent / f".{race_dest.name}.migrate.lock").stat().st_mode) == 0o600
 
         fail_dest = race_parent / "fail_dest"
 
@@ -1621,7 +1726,116 @@ def run_self_check():
             failed_stage = True
         assert failed_stage is True
         assert not os.path.lexists(fail_dest)
-        assert not [p for p in race_parent.iterdir() if ".migrate." in p.name]
+        assert not [p for p in race_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
+
+        # Failed init_state_dir leaves no partial STATE_DIR and allows clean retry
+        retry_parent = tmp_path / "retry_parent"
+        retry_legacy = retry_parent / "bandwhich-usage"
+        retry_legacy.mkdir(parents=True, mode=0o700)
+        legacy_payload = {
+            "date": get_today_str(),
+            "today_down": 4242,
+            "today_up": 1337,
+            "apps": {"curl": {"down": 4242, "up": 1337}},
+            "history": {"2025-12-31": {"down": 100, "up": 200, "total": 300}},
+        }
+        (retry_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        retry_state = retry_parent / "theju-bot.bandwidth"
+
+        failed_init_stage = False
+        try:
+            init_state_dir(retry_state, retry_legacy, _post_stage_hook=_simulate_failure)
+        except RuntimeError:
+            failed_init_stage = True
+        assert failed_init_stage is True
+        assert not os.path.lexists(retry_state)
+        assert not [p for p in retry_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
+
+        init_state_dir(retry_state, retry_legacy)
+        assert json.loads((retry_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+            "2025-12-31": {"down": 100, "up": 200, "total": 300}
+        }
+
+        # Symlinked migration lock fails closed with ELOOP
+        symlink_lock_parent = tmp_path / "symlink_lock_parent"
+        symlink_lock_parent.mkdir(mode=0o700)
+        (symlink_lock_parent / ".theju-bot.bandwidth.migrate.lock").symlink_to(outside_file)
+        lock_symlink_rejected = False
+        try:
+            init_state_dir(symlink_lock_parent / "theju-bot.bandwidth", retry_legacy)
+        except OSError as exc:
+            lock_symlink_rejected = exc.errno == errno.ELOOP
+        assert lock_symlink_rejected is True
+        assert not os.path.lexists(symlink_lock_parent / "theju-bot.bandwidth")
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+
+        # Cross-process concurrent migration race tests:
+        # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
+        # 2) Direct ensure_state_dir_fd while migration is staging
+        for mode in ("init_and_fd", "fd_only"):
+            conc_home = tmp_path / f"conc_{mode}"
+            conc_omarchy = conc_home / ".local" / "state" / "omarchy"
+            conc_legacy = conc_omarchy / "bandwhich-usage"
+            conc_state = conc_omarchy / "theju-bot.bandwidth"
+            conc_legacy.mkdir(parents=True, mode=0o700)
+            (conc_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+            racer_procs = []
+            collector_dir = str(Path(__file__).resolve().parent)
+            if mode == "init_and_fd":
+                racer_code = (
+                    "import json, os, sys; "
+                    f"sys.path.insert(0, {collector_dir!r}); "
+                    "import collector; "
+                    "from pathlib import Path; "
+                    f"s = Path({str(conc_state)!r}); "
+                    f"l = Path({str(conc_legacy)!r}); "
+                    "print('waiting', flush=True); "
+                    "collector.init_state_dir(s, l); "
+                    "fd = collector.ensure_state_dir_fd(s); "
+                    "st = collector.load_state(dir_fd=fd); "
+                    "os.close(fd); "
+                    "print(json.dumps(st), flush=True)"
+                )
+            else:
+                racer_code = (
+                    "import json, os, sys; "
+                    f"sys.path.insert(0, {collector_dir!r}); "
+                    "import collector; "
+                    "from pathlib import Path; "
+                    f"s = Path({str(conc_state)!r}); "
+                    "print('waiting', flush=True); "
+                    "fd = collector.ensure_state_dir_fd(s); "
+                    "st = collector.load_state(dir_fd=fd); "
+                    "os.close(fd); "
+                    "print(json.dumps(st), flush=True)"
+                )
+
+            def _spawn_concurrent_caller(_staging_dir, state_path):
+                assert not os.path.lexists(state_path)
+                proc = subprocess.Popen(
+                    [sys.executable, "-c", racer_code],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                racer_procs.append(proc)
+                ready_line = proc.stdout.readline().strip()
+                assert ready_line == "waiting"
+                time.sleep(0.15)
+                assert proc.poll() is None
+                assert not os.path.lexists(state_path)
+
+            init_state_dir(conc_state, conc_legacy, _post_stage_hook=_spawn_concurrent_caller)
+            assert len(racer_procs) == 1
+            out, err = racer_procs[0].communicate(timeout=10)
+            assert racer_procs[0].returncode == 0, err
+            racer_state = json.loads(out.strip())
+            assert racer_state["today_down"] == 4242
+            assert racer_state["today_up"] == 1337
+            assert racer_state["history"] == {"2025-12-31": {"down": 100, "up": 200, "total": 300}}
+            assert stat.S_IMODE((conc_omarchy / f".{conc_state.name}.migrate.lock").stat().st_mode) == 0o600
+            assert not [p for p in conc_omarchy.iterdir() if p.is_dir() and ".migrate." in p.name]
 
         # dir_fd runtime I/O, symlink rejection inside state dir, save_state atomicity, & corrupt quarantine
         io_state_dir = tmp_path / "io_state" / "theju-bot.bandwidth"
