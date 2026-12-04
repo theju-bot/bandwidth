@@ -153,17 +153,19 @@ def _verify_non_symlink_state_paths(state_path: Path):
         raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
 
 
-def _open_migrate_lock(parent_fd: int, state_name: str) -> int:
-    """Open and exclusively lock .{state_name}.migrate.lock under a verified parent_fd."""
-    if not state_name or state_name in (".", ".."):
-        raise OSError(errno.EINVAL, "Invalid state directory name", state_name)
-    lock_name = f".{state_name}.migrate.lock"
+STATE_WRITER_LOCK = ".stats.lock"
+
+
+def _open_exclusive_lock(dir_fd: int, lock_name: str) -> int:
+    """Open and exclusively lock a regular 0o600 lock file under a verified dir_fd."""
+    if not lock_name or lock_name in (".", ".."):
+        raise OSError(errno.EINVAL, "Invalid lock file name", lock_name)
     try:
-        st_existing = os.lstat(lock_name, dir_fd=parent_fd)
+        st_existing = os.lstat(lock_name, dir_fd=dir_fd)
         if stat.S_ISLNK(st_existing.st_mode):
-            raise OSError(errno.ELOOP, "Refusing symlinked migration lock", lock_name)
+            raise OSError(errno.ELOOP, "Refusing symlinked lock file", lock_name)
         if not stat.S_ISREG(st_existing.st_mode):
-            raise OSError(errno.EINVAL, "Migration lock is not a regular file", lock_name)
+            raise OSError(errno.EINVAL, "Lock path is not a regular file", lock_name)
     except FileNotFoundError:
         pass
 
@@ -171,18 +173,30 @@ def _open_migrate_lock(parent_fd: int, state_name: str) -> int:
         lock_name,
         os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
         0o600,
-        dir_fd=parent_fd,
+        dir_fd=dir_fd,
     )
     try:
         st = os.fstat(lock_fd)
         if not stat.S_ISREG(st.st_mode):
-            raise OSError(errno.EINVAL, "Migration lock is not a regular file", lock_name)
+            raise OSError(errno.EINVAL, "Lock path is not a regular file", lock_name)
         os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX)
         return lock_fd
     except Exception:
         os.close(lock_fd)
         raise
+
+
+def _open_migrate_lock(parent_fd: int, state_name: str) -> int:
+    """Open and exclusively lock .{state_name}.migrate.lock under a verified parent_fd."""
+    if not state_name or state_name in (".", ".."):
+        raise OSError(errno.EINVAL, "Invalid state directory name", state_name)
+    return _open_exclusive_lock(parent_fd, f".{state_name}.migrate.lock")
+
+
+def _open_state_writer_lock(state_fd: int) -> int:
+    """Serialize stats.json reads/writes/recovery under a verified state dir_fd."""
+    return _open_exclusive_lock(state_fd, STATE_WRITER_LOCK)
 
 
 def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
@@ -519,142 +533,132 @@ def _should_replace_partial_stats(
     )
 
 
-def _cleanup_stale_recover_temps(root_fd: int, rel_dirs: list):
-    """Remove any leftover .*.recover.* temporary files from an interrupted recovery."""
-    for rel_dir in [()] + list(rel_dirs):
-        try:
-            dfd = _open_rel_dir_nofollow(root_fd, rel_dir)
-        except OSError:
-            continue
-        try:
-            with os.scandir(dfd) as entries:
-                for entry in entries:
-                    if (
-                        entry.name.startswith(".")
-                        and ".recover." in entry.name
-                        and not entry.is_symlink()
-                        and entry.is_file(follow_symlinks=False)
-                    ):
-                        os.unlink(entry.name, dir_fd=dfd)
-        finally:
-            os.close(dfd)
+def _try_open_rel_dir_nofollow(root_fd: int, rel_dirs: tuple):
+    """Open relative subdirs under root_fd with O_NOFOLLOW; return None if any component is missing."""
+    cur_fd = os.dup(root_fd)
+    try:
+        for part in rel_dirs:
+            try:
+                next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
+            except FileNotFoundError:
+                os.close(cur_fd)
+                return None
+            os.close(cur_fd)
+            cur_fd = next_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
 
 
 def _recover_existing_state_locked(legacy_path: Path, state_path: Path, parent_fd: int, _post_stage_hook=None):
-    """Recover missing legacy state into an existing un-marked state_path via staged temp files and atomic publish."""
+    """Recover missing legacy state from dedicated staging_path, coordinated with state writer lock."""
     if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
         return
 
     state_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
     staging_path = None
-    staged_ops = []
     try:
         if _has_migration_marker(state_fd):
             return
 
         staging_path, expected_dirs, expected_files = _stage_legacy_tree(legacy_path, state_path, parent_fd)
-        _cleanup_stale_recover_temps(state_fd, expected_dirs)
-        staging_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
-        try:
-            for rel_dir in expected_dirs:
-                cur_fd = os.dup(state_fd)
-                try:
-                    for part in rel_dir:
-                        try:
-                            st = os.lstat(part, dir_fd=cur_fd)
-                            if stat.S_ISLNK(st.st_mode):
-                                raise OSError(errno.ELOOP, "Refusing symlink inside state directory", part)
-                        except FileNotFoundError:
-                            os.mkdir(part, 0o700, dir_fd=cur_fd)
-                            os.fsync(cur_fd)
-                        next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
-                        os.fchmod(next_fd, 0o700)
-                        os.close(cur_fd)
-                        cur_fd = next_fd
-                finally:
-                    os.close(cur_fd)
-
-            for rel_parts, expected_size in expected_files:
-                fname = rel_parts[-1]
-                rel_dir = rel_parts[:-1]
-                dst_pfd = _open_rel_dir_nofollow(state_fd, rel_dir)
-                src_pfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
-                try:
-                    needs_copy = False
-                    replace_existing = False
-                    try:
-                        st_existing = os.lstat(fname, dir_fd=dst_pfd)
-                        if stat.S_ISLNK(st_existing.st_mode):
-                            raise OSError(errno.ELOOP, "Refusing symlink inside state directory", fname)
-                        if not stat.S_ISREG(st_existing.st_mode):
-                            raise OSError(errno.EINVAL, "State entry is not a regular file", fname)
-                        if rel_parts == ("stats.json",) and _should_replace_partial_stats(dst_pfd, src_pfd):
-                            replace_existing = True
-                    except FileNotFoundError:
-                        needs_copy = True
-
-                    if needs_copy or replace_existing:
-                        src_ffd = _open_file_nofollow(fname, dir_fd=src_pfd)
-                        tmp_name = f".{fname}.recover.{os.getpid()}.{secrets.token_hex(8)}"
-                        dst_ffd = None
-                        try:
-                            dst_ffd = os.open(
-                                tmp_name,
-                                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                                0o600,
-                                dir_fd=dst_pfd,
-                            )
-                            os.fchmod(dst_ffd, 0o600)
-                        except Exception:
-                            os.close(src_ffd)
-                            if dst_ffd is not None:
-                                os.close(dst_ffd)
-                            raise
-                        staged_ops.append([rel_dir, tmp_name, fname, expected_size, False])
-                        with os.fdopen(src_ffd, "rb") as sf, os.fdopen(dst_ffd, "wb") as df:
-                            shutil.copyfileobj(sf, df)
-                            df.flush()
-                            if os.fstat(df.fileno()).st_size != expected_size:
-                                raise OSError(errno.EIO, "Incomplete staged recovery file", "/".join(rel_parts))
-                            os.fsync(df.fileno())
-                finally:
-                    os.close(dst_pfd)
-                    os.close(src_pfd)
-        finally:
-            os.close(staging_fd)
 
         if _post_stage_hook is not None:
             _post_stage_hook(staging_path, state_path)
 
-        for op in staged_ops:
-            rel_dir, tmp_name, fname, expected_size, _published = op
-            dst_pfd = _open_rel_dir_nofollow(state_fd, rel_dir)
+        writer_lock_fd = _open_state_writer_lock(state_fd)
+        try:
+            staging_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
             try:
-                st_tmp = os.lstat(tmp_name, dir_fd=dst_pfd)
-                if not stat.S_ISREG(st_tmp.st_mode) or st_tmp.st_size != expected_size:
-                    raise OSError(errno.EIO, "Staged recovery file incomplete before publish", fname)
-                os.replace(tmp_name, fname, src_dir_fd=dst_pfd, dst_dir_fd=dst_pfd)
-                op[4] = True
-                os.fsync(dst_pfd)
+                planned_ops = []
+                for rel_parts, expected_size in expected_files:
+                    fname = rel_parts[-1]
+                    rel_dir = rel_parts[:-1]
+                    dst_pfd = _try_open_rel_dir_nofollow(state_fd, rel_dir)
+                    src_pfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
+                    try:
+                        action = None
+                        expected_dst_id = None
+                        if dst_pfd is None:
+                            action = "link"
+                        else:
+                            try:
+                                st_existing = os.lstat(fname, dir_fd=dst_pfd)
+                                if stat.S_ISLNK(st_existing.st_mode):
+                                    raise OSError(errno.ELOOP, "Refusing symlink inside state directory", fname)
+                                if not stat.S_ISREG(st_existing.st_mode):
+                                    raise OSError(errno.EINVAL, "State entry is not a regular file", fname)
+                                if rel_parts == ("stats.json",) and _should_replace_partial_stats(dst_pfd, src_pfd):
+                                    action = "replace"
+                                    expected_dst_id = (
+                                        st_existing.st_dev,
+                                        st_existing.st_ino,
+                                        st_existing.st_mtime_ns,
+                                        st_existing.st_size,
+                                    )
+                            except FileNotFoundError:
+                                action = "link"
+                        if action is not None:
+                            planned_ops.append((rel_dir, fname, expected_size, action, expected_dst_id))
+                    finally:
+                        if dst_pfd is not None:
+                            os.close(dst_pfd)
+                        os.close(src_pfd)
+
+                for rel_dir in expected_dirs:
+                    cur_fd = os.dup(state_fd)
+                    try:
+                        for part in rel_dir:
+                            try:
+                                st = os.lstat(part, dir_fd=cur_fd)
+                                if stat.S_ISLNK(st.st_mode):
+                                    raise OSError(errno.ELOOP, "Refusing symlink inside state directory", part)
+                            except FileNotFoundError:
+                                os.mkdir(part, 0o700, dir_fd=cur_fd)
+                                os.fsync(cur_fd)
+                            next_fd = _open_dir_nofollow(part, dir_fd=cur_fd)
+                            os.fchmod(next_fd, 0o700)
+                            os.close(cur_fd)
+                            cur_fd = next_fd
+                    finally:
+                        os.close(cur_fd)
+
+                for rel_dir, fname, expected_size, action, expected_dst_id in planned_ops:
+                    dst_pfd = _open_rel_dir_nofollow(state_fd, rel_dir)
+                    src_pfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
+                    try:
+                        st_src = os.lstat(fname, dir_fd=src_pfd)
+                        if not stat.S_ISREG(st_src.st_mode) or st_src.st_size != expected_size:
+                            raise OSError(errno.EIO, "Staged recovery file incomplete before publish", fname)
+                        if action == "link":
+                            try:
+                                os.link(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                            except FileExistsError:
+                                # Concurrent external writer created this file just before publish; keep it.
+                                continue
+                            except OSError as e:
+                                if e.errno not in (errno.EXDEV, errno.EPERM, errno.ENOSYS):
+                                    raise
+                                os.replace(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                        else:
+                            st_cur = os.lstat(fname, dir_fd=dst_pfd)
+                            cur_id = (st_cur.st_dev, st_cur.st_ino, st_cur.st_mtime_ns, st_cur.st_size)
+                            if cur_id != expected_dst_id and not _should_replace_partial_stats(dst_pfd, src_pfd):
+                                continue
+                            os.replace(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                        os.fsync(dst_pfd)
+                    finally:
+                        os.close(dst_pfd)
+                        os.close(src_pfd)
             finally:
-                os.close(dst_pfd)
+                os.close(staging_fd)
+        finally:
+            os.close(writer_lock_fd)
 
         enforce_private_permissions(state_path)
         _write_migration_marker(state_fd)
     finally:
-        for rel_dir, tmp_name, _fname, _expected_size, published in reversed(staged_ops):
-            if published:
-                continue
-            try:
-                dst_pfd = _open_rel_dir_nofollow(state_fd, rel_dir)
-            except OSError:
-                continue
-            try:
-                os.unlink(tmp_name, dir_fd=dst_pfd)
-            except OSError:
-                pass
-            finally:
-                os.close(dst_pfd)
         os.close(state_fd)
         if staging_path is not None and os.path.lexists(staging_path):
             shutil.rmtree(staging_path, ignore_errors=True)
@@ -1049,7 +1053,9 @@ def load_state(dir_fd: int = None):
         dir_fd = ensure_state_dir_fd(STATE_DIR)
         own_dir_fd = True
 
+    writer_lock_fd = None
     try:
+        writer_lock_fd = _open_state_writer_lock(dir_fd)
         try:
             fd = os.open("stats.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
         except FileNotFoundError:
@@ -1113,6 +1119,11 @@ def load_state(dir_fd: int = None):
         data.setdefault("current_rates", {})
         return data
     finally:
+        if writer_lock_fd is not None:
+            try:
+                os.close(writer_lock_fd)
+            except OSError:
+                pass
         if own_dir_fd:
             try:
                 os.close(dir_fd)
@@ -1126,9 +1137,11 @@ def save_state(state, dir_fd: int = None):
         dir_fd = ensure_state_dir_fd(STATE_DIR)
         own_dir_fd = True
 
+    writer_lock_fd = None
     tmp_name = None
     fd = -1
     try:
+        writer_lock_fd = _open_state_writer_lock(dir_fd)
         for _ in range(16):
             candidate = f".stats.json.tmp.{os.getpid()}.{secrets.token_hex(8)}"
             try:
@@ -1166,6 +1179,11 @@ def save_state(state, dir_fd: int = None):
         if tmp_name is not None:
             try:
                 os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        if writer_lock_fd is not None:
+            try:
+                os.close(writer_lock_fd)
             except OSError:
                 pass
         if own_dir_fd:
@@ -2328,19 +2346,18 @@ def run_self_check():
         assert (valid_dst_state / MIGRATION_MARKER).is_file()
         assert json.loads((valid_dst_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
 
-        # Interrupted recovery stages to hidden temps without publishing partial final names, cleans up, & retries
+        # Interrupted recovery uses dedicated staging dir without deleting unrelated dotfiles, & retries cleanly
         rec_fail_parent = tmp_path / "recover_interrupted"
         rec_fail_legacy = rec_fail_parent / "bandwhich-usage"
         rec_fail_state = rec_fail_parent / "theju-bot.bandwidth"
         (rec_fail_legacy / "nested").mkdir(parents=True, mode=0o700)
-        rec_fail_state.mkdir(parents=True, mode=0o700)
+        (rec_fail_state / "nested").mkdir(parents=True, mode=0o700)
         (rec_fail_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
         (rec_fail_legacy / "config.json").write_text('{"unit": "MB"}', encoding="utf-8")
         (rec_fail_legacy / "nested" / "extra.json").write_text('{"nested": true}', encoding="utf-8")
-        # Simulate an oversized stale recovery temp left by a killed process
-        (rec_fail_state / ".stats.json.recover.99999.deadbeef").write_text(
-            "x" * (MAX_RECOVERY_STATS_BYTES + 10), encoding="utf-8"
-        )
+        # Unrelated user dotfiles matching old broad patterns must never be deleted
+        (rec_fail_state / ".stats.json.recover.keep").write_text("keep-me", encoding="utf-8")
+        (rec_fail_state / "nested" / ".custom.recover.note").write_text("keep-nested", encoding="utf-8")
 
         rec_failed = False
         try:
@@ -2352,17 +2369,103 @@ def run_self_check():
         assert not os.path.lexists(rec_fail_state / "config.json")
         assert not os.path.lexists(rec_fail_state / "nested" / "extra.json")
         assert not os.path.lexists(rec_fail_state / MIGRATION_MARKER)
-        assert not [p for p in rec_fail_state.iterdir() if ".recover." in p.name]
+        assert (rec_fail_state / ".stats.json.recover.keep").read_text(encoding="utf-8") == "keep-me"
+        assert (rec_fail_state / "nested" / ".custom.recover.note").read_text(encoding="utf-8") == "keep-nested"
         assert not [p for p in rec_fail_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
 
         init_state_dir(rec_fail_state, rec_fail_legacy)
         assert (rec_fail_state / MIGRATION_MARKER).is_file()
+        assert (rec_fail_state / ".stats.json.recover.keep").read_text(encoding="utf-8") == "keep-me"
+        assert (rec_fail_state / "nested" / ".custom.recover.note").read_text(encoding="utf-8") == "keep-nested"
         assert json.loads((rec_fail_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
             "2025-12-31": {"down": 100, "up": 200, "total": 300}
         }
         assert (rec_fail_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
         assert (rec_fail_state / "nested" / "extra.json").read_text(encoding="utf-8") == '{"nested": true}'
-        assert not [p for p in rec_fail_state.iterdir() if ".recover." in p.name]
+
+        # Destination stats saved by running writer during staging are preserved across recovery
+        for init_mode in ("missing_dst", "placeholder_dst"):
+            race_wr_parent = tmp_path / f"recover_writer_{init_mode}"
+            race_wr_legacy = race_wr_parent / "bandwhich-usage"
+            race_wr_state = race_wr_parent / "theju-bot.bandwidth"
+            race_wr_legacy.mkdir(parents=True, mode=0o700)
+            race_wr_state.mkdir(parents=True, mode=0o700)
+            (race_wr_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+            (race_wr_legacy / "config.json").write_text('{"unit": "MB"}', encoding="utf-8")
+            if init_mode == "placeholder_dst":
+                (race_wr_state / "stats.json").write_text("", encoding="utf-8")
+
+            def _simulate_live_writer(_staging, state_dir_path):
+                live_fd = _open_dir_nofollow(state_dir_path)
+                try:
+                    live_state = {
+                        "date": get_today_str(),
+                        "today_down": 7777,
+                        "today_up": 888,
+                        "apps": {"curl": {"down": 7777, "up": 888}},
+                        "history": {"2026-01-05": {"down": 50, "up": 60, "total": 110}},
+                    }
+                    save_state(live_state, dir_fd=live_fd)
+                finally:
+                    os.close(live_fd)
+
+            init_state_dir(race_wr_state, race_wr_legacy, _post_stage_hook=_simulate_live_writer)
+            assert (race_wr_state / MIGRATION_MARKER).is_file()
+            saved = json.loads((race_wr_state / "stats.json").read_text(encoding="utf-8"))
+            assert saved["today_down"] == 7777 and saved["history"] == {
+                "2026-01-05": {"down": 50, "up": 60, "total": 110}
+            }
+            assert (race_wr_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
+
+        # Cross-process writer lock coordination: external save_state holding .stats.lock before publish is preserved
+        xproc_parent = tmp_path / "xproc_writer_coord"
+        xproc_legacy = xproc_parent / "bandwhich-usage"
+        xproc_state = xproc_parent / "theju-bot.bandwidth"
+        xproc_legacy.mkdir(parents=True, mode=0o700)
+        xproc_state.mkdir(parents=True, mode=0o700)
+        (xproc_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        (xproc_state / "stats.json").write_text("", encoding="utf-8")
+
+        collector_dir_for_xproc = str(Path(__file__).resolve().parent)
+        writer_script = (
+            "import json, os, sys, time; "
+            f"sys.path.insert(0, {collector_dir_for_xproc!r}); "
+            "import collector; "
+            "from pathlib import Path; "
+            f"dfd = collector._open_dir_nofollow(Path({str(xproc_state)!r})); "
+            "lfd = collector._open_state_writer_lock(dfd); "
+            "print('locked', flush=True); "
+            "time.sleep(0.15); "
+            "fd = os.open('.writer.tmp', os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=dfd); "
+            "payload = json.dumps({'date': collector.get_today_str(), 'today_down': 8888, 'today_up': 999, 'apps': {}, 'history': {'2026-01-06': {'down': 80, 'up': 90, 'total': 170}}}); "
+            "os.write(fd, payload.encode('utf-8')); "
+            "os.fsync(fd); "
+            "os.close(fd); "
+            "os.replace('.writer.tmp', 'stats.json', src_dir_fd=dfd, dst_dir_fd=dfd); "
+            "os.fsync(dfd); "
+            "os.close(lfd); "
+            "os.close(dfd); "
+            "print('saved', flush=True)"
+        )
+        writer_proc = None
+
+        def _spawn_xproc_writer(_staging, _state_path):
+            nonlocal writer_proc
+            writer_proc = subprocess.Popen(
+                [sys.executable, "-c", writer_script],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            assert writer_proc.stdout.readline().strip() == "locked"
+
+        init_state_dir(xproc_state, xproc_legacy, _post_stage_hook=_spawn_xproc_writer)
+        assert writer_proc is not None
+        x_out, x_err = writer_proc.communicate(timeout=10)
+        assert writer_proc.returncode == 0, x_err
+        assert x_out.strip() == "saved"
+        assert (xproc_state / MIGRATION_MARKER).is_file()
+        assert json.loads((xproc_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 8888
 
         # Cross-process concurrent migration race tests:
         # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
