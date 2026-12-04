@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import sys
+import errno
 import json
 import time
 import re
@@ -23,58 +24,224 @@ STATE_DIR = Path.home() / ".local/state/omarchy/theju-bot.bandwidth"
 LEGACY_DIR = Path.home() / ".local/state/omarchy/bandwhich-usage"
 
 
+def _open_dir_nofollow(path, dir_fd=None):
+    """Open an existing directory without following symlinks and verify its identity."""
+    st = os.lstat(path, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing to traverse symlinked directory", os.fspath(path))
+    if not stat.S_ISDIR(st.st_mode):
+        raise NotADirectoryError(errno.ENOTDIR, "Path is not a directory", os.fspath(path))
+
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISDIR(st_fd.st_mode) or st_fd.st_dev != st.st_dev or st_fd.st_ino != st.st_ino:
+            raise OSError(errno.ELOOP, "Directory changed during verification", os.fspath(path))
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
+def _open_file_nofollow(name: str, dir_fd: int):
+    """Open an existing regular file under dir_fd without following symlinks."""
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing to open symlinked file", name)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "Path is not a regular file", name)
+
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    try:
+        fd = os.open(name, os.O_RDONLY | flags, dir_fd=dir_fd)
+    except PermissionError:
+        fd = os.open(name, os.O_WRONLY | flags, dir_fd=dir_fd)
+    try:
+        st_fd = os.fstat(fd)
+        if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_dev != st.st_dev or st_fd.st_ino != st.st_ino:
+            raise OSError(errno.ELOOP, "File changed during verification", name)
+        return fd
+    except Exception:
+        os.close(fd)
+        raise
+
+
 def enforce_private_permissions(root: Path):
     """Ensure directory tree uses strict owner-only modes (0o700 dirs, 0o600 files)."""
-    if not root.is_symlink():
-        os.chmod(root, 0o700)
-    for dirpath, dirnames, filenames in os.walk(root):
-        for dirname in dirnames:
-            dpath = Path(dirpath) / dirname
-            if not dpath.is_symlink():
-                os.chmod(dpath, 0o700)
-        for filename in filenames:
-            fpath = Path(dirpath) / filename
-            if not fpath.is_symlink():
-                os.chmod(fpath, 0o600)
+    root_fd = _open_dir_nofollow(Path(root))
+    stack = [root_fd]
+    visited = set()
+    try:
+        st_root = os.fstat(root_fd)
+        visited.add((st_root.st_dev, st_root.st_ino))
+        os.fchmod(root_fd, 0o700)
+
+        while stack:
+            cur_fd = stack.pop()
+            try:
+                with os.scandir(cur_fd) as entries:
+                    for entry in entries:
+                        if entry.name in ("", ".", "..") or entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            try:
+                                sub_fd = _open_dir_nofollow(entry.name, dir_fd=cur_fd)
+                            except OSError:
+                                continue
+                            try:
+                                st_sub = os.fstat(sub_fd)
+                                key = (st_sub.st_dev, st_sub.st_ino)
+                                if key in visited:
+                                    os.close(sub_fd)
+                                    continue
+                                visited.add(key)
+                                os.fchmod(sub_fd, 0o700)
+                                stack.append(sub_fd)
+                            except Exception:
+                                os.close(sub_fd)
+                                raise
+                        elif entry.is_file(follow_symlinks=False):
+                            try:
+                                file_fd = _open_file_nofollow(entry.name, dir_fd=cur_fd)
+                            except OSError:
+                                continue
+                            try:
+                                os.fchmod(file_fd, 0o600)
+                            finally:
+                                os.close(file_fd)
+            finally:
+                os.close(cur_fd)
+    except Exception:
+        while stack:
+            try:
+                os.close(stack.pop())
+            except OSError:
+                pass
+        raise
 
 
 def migrate_legacy_state(legacy_dir: Path, state_dir: Path):
     """Migrate legacy state into an owner-only directory without copying legacy modes."""
-    if state_dir.exists() or not legacy_dir.exists():
+    legacy_path = Path(legacy_dir)
+    state_path = Path(state_dir)
+    if (
+        os.path.lexists(state_path)
+        or state_path.is_symlink()
+        or not os.path.lexists(legacy_path)
+        or legacy_path.is_symlink()
+        or (os.path.lexists(state_path.parent) and state_path.parent.is_symlink())
+    ):
         return
+    src_root_fd = None
+    dst_root_fd = None
+    stack = []
     try:
-        state_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        os.makedirs(state_dir, mode=0o700, exist_ok=False)
-        os.chmod(state_dir, 0o700)
-        for dirpath, _, filenames in os.walk(legacy_dir):
-            rel = Path(dirpath).relative_to(legacy_dir)
-            dest_dir = state_dir / rel
-            if rel != Path("."):
-                os.makedirs(dest_dir, mode=0o700, exist_ok=True)
-                os.chmod(dest_dir, 0o700)
-            for filename in filenames:
-                src_file = Path(dirpath) / filename
-                dest_file = dest_dir / filename
-                if src_file.is_symlink() or not src_file.is_file():
-                    continue
-                with open(src_file, "rb") as src_f:
-                    fd = os.open(dest_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "wb") as dst_f:
-                        shutil.copyfileobj(src_f, dst_f)
-                os.chmod(dest_file, 0o600)
-        enforce_private_permissions(state_dir)
+        src_root_fd = _open_dir_nofollow(legacy_path)
+        os.makedirs(state_path.parent, mode=0o700, exist_ok=True)
+        if state_path.parent.is_symlink():
+            return
+        os.mkdir(state_path, 0o700)
+        dst_root_fd = _open_dir_nofollow(state_path)
+        os.fchmod(dst_root_fd, 0o700)
+
+        st_src_root = os.fstat(src_root_fd)
+        visited = {(st_src_root.st_dev, st_src_root.st_ino)}
+        stack.append((src_root_fd, dst_root_fd))
+        src_root_fd = None
+        dst_root_fd = None
+
+        while stack:
+            cur_src_fd, cur_dst_fd = stack.pop()
+            try:
+                with os.scandir(cur_src_fd) as entries:
+                    for entry in entries:
+                        if entry.name in ("", ".", "..") or entry.is_symlink():
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            try:
+                                sub_src_fd = _open_dir_nofollow(entry.name, dir_fd=cur_src_fd)
+                            except OSError:
+                                continue
+                            st_sub = os.fstat(sub_src_fd)
+                            key = (st_sub.st_dev, st_sub.st_ino)
+                            if key in visited:
+                                os.close(sub_src_fd)
+                                continue
+                            visited.add(key)
+                            sub_dst_fd = None
+                            try:
+                                os.mkdir(entry.name, 0o700, dir_fd=cur_dst_fd)
+                                sub_dst_fd = _open_dir_nofollow(entry.name, dir_fd=cur_dst_fd)
+                                os.fchmod(sub_dst_fd, 0o700)
+                            except Exception:
+                                os.close(sub_src_fd)
+                                if sub_dst_fd is not None:
+                                    os.close(sub_dst_fd)
+                                raise
+                            stack.append((sub_src_fd, sub_dst_fd))
+                        elif entry.is_file(follow_symlinks=False):
+                            try:
+                                src_file_fd = _open_file_nofollow(entry.name, dir_fd=cur_src_fd)
+                            except OSError:
+                                continue
+                            dst_file_fd = None
+                            try:
+                                dst_file_fd = os.open(
+                                    entry.name,
+                                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                                    0o600,
+                                    dir_fd=cur_dst_fd,
+                                )
+                                os.fchmod(dst_file_fd, 0o600)
+                            except Exception:
+                                os.close(src_file_fd)
+                                if dst_file_fd is not None:
+                                    os.close(dst_file_fd)
+                                raise
+                            with os.fdopen(src_file_fd, "rb") as src_f, os.fdopen(dst_file_fd, "wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+            finally:
+                os.close(cur_src_fd)
+                os.close(cur_dst_fd)
+
+        enforce_private_permissions(state_path)
     except Exception:
         pass
+    finally:
+        if src_root_fd is not None:
+            try:
+                os.close(src_root_fd)
+            except OSError:
+                pass
+        if dst_root_fd is not None:
+            try:
+                os.close(dst_root_fd)
+            except OSError:
+                pass
+        while stack:
+            s_fd, d_fd = stack.pop()
+            for fd in (s_fd, d_fd):
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+
+
+def init_state_dir(state_dir: Path, legacy_dir: Path):
+    """Ensure existing real state_dir is owner-only, or migrate from real legacy_dir."""
+    if state_dir.is_symlink():
+        return
+    if state_dir.exists():
+        try:
+            enforce_private_permissions(state_dir)
+        except Exception:
+            pass
+    else:
+        migrate_legacy_state(legacy_dir, state_dir)
 
 
 # Ensure existing state directory is restricted to owner
-if STATE_DIR.exists():
-    try:
-        enforce_private_permissions(STATE_DIR)
-    except Exception:
-        pass
-else:
-    migrate_legacy_state(LEGACY_DIR, STATE_DIR)
+init_state_dir(STATE_DIR, LEGACY_DIR)
 
 STATE_FILE = STATE_DIR / "stats.json"
 LOCK_FILE = STATE_DIR / "daemon.lock"
@@ -808,6 +975,93 @@ def run_self_check():
         enforce_private_permissions(migrated_dir)
         assert stat.S_IMODE(migrated_dir.stat().st_mode) == 0o700
         assert stat.S_IMODE((migrated_dir / "stats.json").stat().st_mode) == 0o600
+
+        # Ensure symlinked roots and symlinked entries cannot escape the state tree
+        outside_dir = tmp_path / "outside_target"
+        outside_sub = outside_dir / "sub"
+        outside_sub.mkdir(parents=True)
+        outside_file = outside_dir / "secret.txt"
+        outside_nested = outside_sub / "nested.txt"
+        outside_file.write_text("keep-perms", encoding="utf-8")
+        outside_nested.write_text("keep-nested-perms", encoding="utf-8")
+        os.chmod(outside_dir, 0o755)
+        os.chmod(outside_sub, 0o755)
+        os.chmod(outside_file, 0o644)
+        os.chmod(outside_nested, 0o644)
+
+        linked_root = tmp_path / "linked_state_root"
+        linked_root.symlink_to(outside_dir)
+        rejected_root = False
+        try:
+            enforce_private_permissions(linked_root)
+        except OSError as exc:
+            rejected_root = exc.errno in (errno.ELOOP, errno.ENOTDIR)
+        assert rejected_root is True
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_sub.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+        assert stat.S_IMODE(outside_nested.stat().st_mode) == 0o644
+
+        # Startup initialization rejects live and broken symlinked STATE_DIR
+        init_state_dir(linked_root, legacy_dir)
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+
+        broken_state = tmp_path / "broken_state_root"
+        broken_state.symlink_to(tmp_path / "nonexistent_target")
+        init_state_dir(broken_state, legacy_dir)
+        assert broken_state.is_symlink() and not broken_state.exists()
+
+        # Real root containing symlinked subdir/file skips symlinks without altering targets
+        real_root = tmp_path / "real_root"
+        real_sub = real_root / "real_sub"
+        real_sub.mkdir(parents=True)
+        real_file = real_root / "real.json"
+        real_nested = real_sub / "inner.json"
+        real_file.write_text("{}", encoding="utf-8")
+        real_nested.write_text("{}", encoding="utf-8")
+        os.chmod(real_root, 0o755)
+        os.chmod(real_sub, 0o755)
+        os.chmod(real_file, 0o644)
+        os.chmod(real_nested, 0o644)
+        (real_root / "linked_sub").symlink_to(outside_dir)
+        (real_root / "linked_file").symlink_to(outside_file)
+        (real_root / "broken_entry").symlink_to(tmp_path / "missing_entry")
+
+        enforce_private_permissions(real_root)
+        assert stat.S_IMODE(real_root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(real_sub.stat().st_mode) == 0o700
+        assert stat.S_IMODE(real_file.stat().st_mode) == 0o600
+        assert stat.S_IMODE(real_nested.stat().st_mode) == 0o600
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_sub.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+        assert stat.S_IMODE(outside_nested.stat().st_mode) == 0o644
+
+        # Legacy migration rejects symlinked roots and skips symlinked entries
+        dest_from_linked_legacy = tmp_path / "dest_from_linked_legacy"
+        migrate_legacy_state(linked_root, dest_from_linked_legacy)
+        assert not os.path.lexists(dest_from_linked_legacy)
+
+        migrate_legacy_state(legacy_dir, linked_root)
+        assert not (outside_dir / "stats.json").exists()
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+
+        legacy_with_links = tmp_path / "legacy_with_links"
+        legacy_with_links.mkdir()
+        (legacy_with_links / "real_legacy.json").write_text('{"ok": true}', encoding="utf-8")
+        os.chmod(legacy_with_links / "real_legacy.json", 0o644)
+        (legacy_with_links / "escape_dir").symlink_to(outside_dir)
+        (legacy_with_links / "escape_file").symlink_to(outside_file)
+        dest_filtered = tmp_path / "dest_filtered"
+        migrate_legacy_state(legacy_with_links, dest_filtered)
+        assert (dest_filtered / "real_legacy.json").read_text(encoding="utf-8") == '{"ok": true}'
+        assert stat.S_IMODE((dest_filtered / "real_legacy.json").stat().st_mode) == 0o600
+        assert not os.path.lexists(dest_filtered / "escape_dir")
+        assert not os.path.lexists(dest_filtered / "escape_file")
+        assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
+        assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
 
     print("All collector self-checks passed successfully.")
 
