@@ -32,6 +32,7 @@ TRUSTED_BANDWHICH_PATHS = (
     "/bin/bandwhich",
 )
 MAX_ERR_LOG_BYTES = 65536
+MAX_RECOVERY_STATS_BYTES = 1024 * 1024
 
 try:
     _LIBC = ctypes.CDLL("libc.so.6")
@@ -441,17 +442,51 @@ def _verify_staged_tree(
         os.close(staging_fd)
 
 
-def _read_file_bytes_nofollow(name: str, dir_fd: int) -> bytes:
-    """Read a regular file inside dir_fd without following symlinks."""
-    ffd = _open_file_nofollow(name, dir_fd=dir_fd)
-    with os.fdopen(ffd, "rb") as f:
-        return f.read()
+def _read_file_bytes_nofollow(name: str, dir_fd: int, max_bytes: int = MAX_RECOVERY_STATS_BYTES) -> bytes:
+    """Read up to max_bytes of a regular file inside dir_fd without following symlinks."""
+    st = os.lstat(name, dir_fd=dir_fd)
+    if stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "Refusing to open symlinked file", name)
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "Path is not a regular file", name)
+    if st.st_size > max_bytes:
+        raise OSError(errno.EFBIG, f"File exceeds {max_bytes}-byte recovery limit", name)
+
+    ffd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+    try:
+        st_fd = os.fstat(ffd)
+        if not stat.S_ISREG(st_fd.st_mode) or st_fd.st_dev != st.st_dev or st_fd.st_ino != st.st_ino:
+            raise OSError(errno.ELOOP, "File changed during verification", name)
+        if st_fd.st_size > max_bytes:
+            raise OSError(errno.EFBIG, f"File exceeds {max_bytes}-byte recovery limit", name)
+        with os.fdopen(ffd, "rb") as f:
+            ffd = -1
+            data = f.read(max_bytes + 1)
+        if len(data) > max_bytes:
+            raise OSError(errno.EFBIG, f"File exceeds {max_bytes}-byte recovery limit", name)
+        return data
+    finally:
+        if ffd >= 0:
+            try:
+                os.close(ffd)
+            except OSError:
+                pass
 
 
-def _should_replace_partial_stats(dst_parent_fd: int, staged_parent_fd: int) -> bool:
+def _should_replace_partial_stats(
+    dst_parent_fd: int,
+    staged_parent_fd: int,
+    max_bytes: int = MAX_RECOVERY_STATS_BYTES,
+) -> bool:
     """True when existing un-marked stats.json is corrupt/empty or an all-zero placeholder and staged copy has data."""
-    raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd)
-    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd)
+    try:
+        raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd, max_bytes=max_bytes)
+        raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
+    except OSError as e:
+        if e.errno == errno.EFBIG:
+            sys.stderr.write(f"Skipped replacing stats.json during migration recovery: {e}\n")
+            return False
+        raise
 
     try:
         src_data = json.loads(raw_src.decode("utf-8"))
@@ -2166,6 +2201,48 @@ def run_self_check():
         init_state_dir(preserve_state, preserve_legacy)
         assert (preserve_state / MIGRATION_MARKER).is_file()
         assert json.loads((preserve_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
+
+        # Bounded recovery reads reject oversized stats.json without OOM and preserve both files
+        limit_dir = tmp_path / "bounded_read"
+        limit_dir.mkdir(mode=0o700)
+        (limit_dir / "small.json").write_bytes(b"a" * 32)
+        (limit_dir / "big.json").write_bytes(b"b" * 33)
+        limit_fd = _open_dir_nofollow(limit_dir)
+        try:
+            assert len(_read_file_bytes_nofollow("small.json", limit_fd, max_bytes=32)) == 32
+            hit_efbig = False
+            try:
+                _read_file_bytes_nofollow("big.json", limit_fd, max_bytes=32)
+            except OSError as exc:
+                hit_efbig = exc.errno == errno.EFBIG
+            assert hit_efbig is True
+        finally:
+            os.close(limit_fd)
+
+        for huge_side in ("dst_huge", "src_huge"):
+            huge_parent = tmp_path / huge_side
+            huge_legacy = huge_parent / "bandwhich-usage"
+            huge_state = huge_parent / "theju-bot.bandwidth"
+            huge_legacy.mkdir(parents=True, mode=0o700)
+            huge_state.mkdir(parents=True, mode=0o700)
+            (huge_legacy / "config.json").write_text('{"unit": "MB"}', encoding="utf-8")
+            huge_blob = '{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}'
+            if huge_side == "dst_huge":
+                (huge_state / "stats.json").write_text(huge_blob, encoding="utf-8")
+                (huge_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+                expected_dst_size = (huge_state / "stats.json").stat().st_size
+                expected_src_size = (huge_legacy / "stats.json").stat().st_size
+            else:
+                (huge_state / "stats.json").write_text("", encoding="utf-8")
+                (huge_legacy / "stats.json").write_text(huge_blob, encoding="utf-8")
+                expected_dst_size = 0
+                expected_src_size = (huge_legacy / "stats.json").stat().st_size
+
+            init_state_dir(huge_state, huge_legacy)
+            assert (huge_state / MIGRATION_MARKER).is_file()
+            assert (huge_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
+            assert (huge_state / "stats.json").stat().st_size == expected_dst_size
+            assert (huge_legacy / "stats.json").stat().st_size == expected_src_size
 
         # Cross-process concurrent migration race tests:
         # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
