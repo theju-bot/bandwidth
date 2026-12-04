@@ -11,6 +11,8 @@ import signal
 import atexit
 import ctypes
 import socket
+import stat
+import tempfile
 from datetime import date
 from pathlib import Path
 
@@ -20,18 +22,59 @@ os.umask(0o077)
 STATE_DIR = Path.home() / ".local/state/omarchy/theju-bot.bandwidth"
 LEGACY_DIR = Path.home() / ".local/state/omarchy/bandwhich-usage"
 
-# Ensure existing state directory is restricted to owner
-if STATE_DIR.exists():
+
+def enforce_private_permissions(root: Path):
+    """Ensure directory tree uses strict owner-only modes (0o700 dirs, 0o600 files)."""
+    if not root.is_symlink():
+        os.chmod(root, 0o700)
+    for dirpath, dirnames, filenames in os.walk(root):
+        for dirname in dirnames:
+            dpath = Path(dirpath) / dirname
+            if not dpath.is_symlink():
+                os.chmod(dpath, 0o700)
+        for filename in filenames:
+            fpath = Path(dirpath) / filename
+            if not fpath.is_symlink():
+                os.chmod(fpath, 0o600)
+
+
+def migrate_legacy_state(legacy_dir: Path, state_dir: Path):
+    """Migrate legacy state into an owner-only directory without copying legacy modes."""
+    if state_dir.exists() or not legacy_dir.exists():
+        return
     try:
-        os.chmod(STATE_DIR, 0o700)
+        state_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.makedirs(state_dir, mode=0o700, exist_ok=False)
+        os.chmod(state_dir, 0o700)
+        for dirpath, _, filenames in os.walk(legacy_dir):
+            rel = Path(dirpath).relative_to(legacy_dir)
+            dest_dir = state_dir / rel
+            if rel != Path("."):
+                os.makedirs(dest_dir, mode=0o700, exist_ok=True)
+                os.chmod(dest_dir, 0o700)
+            for filename in filenames:
+                src_file = Path(dirpath) / filename
+                dest_file = dest_dir / filename
+                if src_file.is_symlink() or not src_file.is_file():
+                    continue
+                with open(src_file, "rb") as src_f:
+                    fd = os.open(dest_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "wb") as dst_f:
+                        shutil.copyfileobj(src_f, dst_f)
+                os.chmod(dest_file, 0o600)
+        enforce_private_permissions(state_dir)
     except Exception:
         pass
 
-if not STATE_DIR.exists() and LEGACY_DIR.exists():
+
+# Ensure existing state directory is restricted to owner
+if STATE_DIR.exists():
     try:
-        shutil.copytree(LEGACY_DIR, STATE_DIR)
+        enforce_private_permissions(STATE_DIR)
     except Exception:
         pass
+else:
+    migrate_legacy_state(LEGACY_DIR, STATE_DIR)
 
 STATE_FILE = STATE_DIR / "stats.json"
 LOCK_FILE = STATE_DIR / "daemon.lock"
@@ -720,6 +763,52 @@ def run_self_check():
     iface3, lport3, rhost3, rport3, proto3, u3, d3, app3 = m3.groups()
     assert iface3 == "wlp3s0" and app3 == "zen-bin"
     assert not is_local_address(rhost3)
+
+    # Test legacy state migration strips world/group-readable permissions
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path = Path(tmpdir)
+        legacy_dir = tmp_path / "legacy"
+        nested_dir = legacy_dir / "nested"
+        nested_dir.mkdir(parents=True)
+        stats_file = legacy_dir / "stats.json"
+        config_file = legacy_dir / "config.json"
+        extra_file = nested_dir / "extra.json"
+        stats_file.write_text('{"today": "2026-01-01"}', encoding="utf-8")
+        config_file.write_text('{"unit": "MB"}', encoding="utf-8")
+        extra_file.write_text('{"nested": true}', encoding="utf-8")
+        os.chmod(legacy_dir, 0o755)
+        os.chmod(nested_dir, 0o755)
+        os.chmod(stats_file, 0o644)
+        os.chmod(config_file, 0o644)
+        os.chmod(extra_file, 0o644)
+
+        migrated_dir = tmp_path / "state" / "theju-bot.bandwidth"
+        old_umask = os.umask(0o022)
+        try:
+            migrate_legacy_state(legacy_dir, migrated_dir)
+        finally:
+            os.umask(old_umask)
+
+        assert migrated_dir.exists()
+        assert (migrated_dir / "stats.json").read_text(encoding="utf-8") == '{"today": "2026-01-01"}'
+        assert (migrated_dir / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
+        assert (migrated_dir / "nested" / "extra.json").read_text(encoding="utf-8") == '{"nested": true}'
+        assert stat.S_IMODE(migrated_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((migrated_dir / "nested").stat().st_mode) == 0o700
+        assert stat.S_IMODE((migrated_dir / "stats.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE((migrated_dir / "config.json").stat().st_mode) == 0o600
+        assert stat.S_IMODE((migrated_dir / "nested" / "extra.json").stat().st_mode) == 0o600
+
+        # Ensure existing state is not overwritten and permissive modes are tightened
+        (migrated_dir / "stats.json").write_text('{"today": "2026-01-02"}', encoding="utf-8")
+        os.chmod(migrated_dir, 0o755)
+        os.chmod(migrated_dir / "stats.json", 0o644)
+        migrate_legacy_state(legacy_dir, migrated_dir)
+        assert (migrated_dir / "stats.json").read_text(encoding="utf-8") == '{"today": "2026-01-02"}'
+        enforce_private_permissions(migrated_dir)
+        assert stat.S_IMODE(migrated_dir.stat().st_mode) == 0o700
+        assert stat.S_IMODE((migrated_dir / "stats.json").stat().st_mode) == 0o600
+
     print("All collector self-checks passed successfully.")
 
 if __name__ == "__main__":
