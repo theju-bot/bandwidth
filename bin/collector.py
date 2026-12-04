@@ -479,15 +479,28 @@ def _should_replace_partial_stats(
     max_bytes: int = MAX_RECOVERY_STATS_BYTES,
 ) -> bool:
     """True when existing un-marked stats.json is corrupt/empty or an all-zero placeholder and staged copy has data."""
-    try:
-        raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd, max_bytes=max_bytes)
-        raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
-    except OSError as e:
-        if e.errno == errno.EFBIG:
-            sys.stderr.write(f"Skipped replacing stats.json during migration recovery: {e}\n")
-            return False
-        raise
+    raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd, max_bytes=max_bytes)
 
+    dst_data = None
+    try:
+        parsed_dst = json.loads(raw_dst.decode("utf-8"))
+        if isinstance(parsed_dst, dict):
+            dst_data = parsed_dst
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        pass
+
+    is_empty_day = (
+        dst_data is not None
+        and "date" in dst_data
+        and dst_data.get("today_down", 0) == 0
+        and dst_data.get("today_up", 0) == 0
+        and not dst_data.get("apps")
+        and not dst_data.get("history")
+    )
+    if dst_data is not None and not is_empty_day:
+        return False
+
+    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
     try:
         src_data = json.loads(raw_src.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
@@ -495,29 +508,15 @@ def _should_replace_partial_stats(
     if not isinstance(src_data, dict):
         return False
 
-    try:
-        dst_data = json.loads(raw_dst.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+    if dst_data is None:
         return True
 
-    if not isinstance(dst_data, dict):
-        return True
-
-    if (
-        "date" in dst_data
-        and dst_data.get("today_down", 0) == 0
-        and dst_data.get("today_up", 0) == 0
-        and not dst_data.get("apps")
-        and not dst_data.get("history")
-        and (
-            src_data.get("today_down", 0) > 0
-            or src_data.get("today_up", 0) > 0
-            or bool(src_data.get("apps"))
-            or bool(src_data.get("history"))
-        )
-    ):
-        return True
-    return False
+    return (
+        src_data.get("today_down", 0) > 0
+        or src_data.get("today_up", 0) > 0
+        or bool(src_data.get("apps"))
+        or bool(src_data.get("history"))
+    )
 
 
 def _recover_existing_state_locked(legacy_path: Path, state_path: Path, parent_fd: int):
@@ -2238,11 +2237,41 @@ def run_self_check():
                 expected_dst_size = 0
                 expected_src_size = (huge_legacy / "stats.json").stat().st_size
 
+            for _attempt in range(2):
+                rejected_efbig = False
+                try:
+                    init_state_dir(huge_state, huge_legacy)
+                except OSError as exc:
+                    rejected_efbig = exc.errno == errno.EFBIG
+                assert rejected_efbig is True, huge_side
+                assert not os.path.lexists(huge_state / MIGRATION_MARKER), huge_side
+                assert not [p for p in huge_parent.iterdir() if p.is_dir() and ".migrate." in p.name]
+                assert (huge_state / "stats.json").stat().st_size == expected_dst_size
+                assert (huge_legacy / "stats.json").stat().st_size == expected_src_size
+
+            # Once oversized condition is resolved, later startup retries and completes recovery
+            if huge_side == "dst_huge":
+                (huge_state / "stats.json").write_text("", encoding="utf-8")
+            else:
+                (huge_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
             init_state_dir(huge_state, huge_legacy)
             assert (huge_state / MIGRATION_MARKER).is_file()
             assert (huge_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
-            assert (huge_state / "stats.json").stat().st_size == expected_dst_size
-            assert (huge_legacy / "stats.json").stat().st_size == expected_src_size
+            assert json.loads((huge_state / "stats.json").read_text(encoding="utf-8"))["history"] == {
+                "2025-12-31": {"down": 100, "up": 200, "total": 300}
+            }
+
+        # Valid non-placeholder dst stats.json succeeds without loading oversized legacy stats.json
+        valid_dst_parent = tmp_path / "valid_dst_huge_src"
+        valid_dst_legacy = valid_dst_parent / "bandwhich-usage"
+        valid_dst_state = valid_dst_parent / "theju-bot.bandwidth"
+        valid_dst_legacy.mkdir(parents=True, mode=0o700)
+        valid_dst_state.mkdir(parents=True, mode=0o700)
+        (valid_dst_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
+        (valid_dst_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
+        init_state_dir(valid_dst_state, valid_dst_legacy)
+        assert (valid_dst_state / MIGRATION_MARKER).is_file()
+        assert json.loads((valid_dst_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
 
         # Cross-process concurrent migration race tests:
         # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
