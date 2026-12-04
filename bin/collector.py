@@ -498,13 +498,44 @@ def _read_file_bytes_nofollow(name: str, dir_fd: int, max_bytes: int = MAX_RECOV
                 pass
 
 
-def _should_replace_partial_stats(
+def _extract_legacy_history_entries(src_data: dict) -> dict:
+    """Extract valid {YYYY-MM-DD: {down, up, total}} records (plus non-zero legacy active day)."""
+    entries = {}
+    raw_hist = src_data.get("history")
+    if isinstance(raw_hist, dict):
+        for day_key, rec in raw_hist.items():
+            if not isinstance(rec, dict):
+                continue
+            try:
+                _validate_iso_date(day_key, "history key")
+                d_val = _coerce_nonneg_int(rec.get("down", 0), "down")
+                u_val = _coerce_nonneg_int(rec.get("up", 0), "up")
+                t_val = _coerce_nonneg_int(rec.get("total", d_val + u_val), "total")
+            except ValueError:
+                continue
+            entries[day_key] = {"down": d_val, "up": u_val, "total": t_val}
+
+    legacy_date = src_data.get("date")
+    if isinstance(legacy_date, str):
+        try:
+            _validate_iso_date(legacy_date, "date")
+            d_val = _coerce_nonneg_int(src_data.get("today_down", 0), "today_down")
+            u_val = _coerce_nonneg_int(src_data.get("today_up", 0), "today_up")
+            if (d_val > 0 or u_val > 0) and legacy_date not in entries:
+                entries[legacy_date] = {"down": d_val, "up": u_val, "total": d_val + u_val}
+        except ValueError:
+            pass
+    return entries
+
+
+def _plan_stats_recovery(
     dst_parent_fd: int,
     staged_parent_fd: int,
     max_bytes: int = MAX_RECOVERY_STATS_BYTES,
-) -> bool:
-    """True when existing un-marked stats.json is corrupt/empty or an all-zero placeholder and staged copy has data."""
+):
+    """Decide stats.json recovery: ('replace', None), ('merge', merged_dict), or (None, None)."""
     raw_dst = _read_file_bytes_nofollow("stats.json", dst_parent_fd, max_bytes=max_bytes)
+    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
 
     dst_data = None
     try:
@@ -514,34 +545,81 @@ def _should_replace_partial_stats(
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
         pass
 
+    try:
+        src_data = json.loads(raw_src.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
+        return None, None
+    if not isinstance(src_data, dict):
+        return None, None
+
+    if dst_data is None:
+        return "replace", None
+
     is_empty_day = (
-        dst_data is not None
-        and "date" in dst_data
+        "date" in dst_data
         and dst_data.get("today_down", 0) == 0
         and dst_data.get("today_up", 0) == 0
         and not dst_data.get("apps")
         and not dst_data.get("history")
     )
-    if dst_data is not None and not is_empty_day:
-        return False
+    if is_empty_day:
+        has_src_data = (
+            src_data.get("today_down", 0) > 0
+            or src_data.get("today_up", 0) > 0
+            or bool(src_data.get("apps"))
+            or bool(src_data.get("history"))
+        )
+        return ("replace", None) if has_src_data else (None, None)
 
-    raw_src = _read_file_bytes_nofollow("stats.json", staged_parent_fd, max_bytes=max_bytes)
-    try:
-        src_data = json.loads(raw_src.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, ValueError):
-        return False
-    if not isinstance(src_data, dict):
-        return False
+    legacy_hist = _extract_legacy_history_entries(src_data)
+    if not legacy_hist:
+        return None, None
 
-    if dst_data is None:
-        return True
+    dst_hist = dict(dst_data["history"]) if isinstance(dst_data.get("history"), dict) else {}
+    active_date = dst_data.get("date")
+    combined_hist = dict(dst_hist)
+    for day_key, rec in legacy_hist.items():
+        if day_key == active_date or day_key in combined_hist:
+            continue
+        combined_hist[day_key] = rec
 
-    return (
-        src_data.get("today_down", 0) > 0
-        or src_data.get("today_up", 0) > 0
-        or bool(src_data.get("apps"))
-        or bool(src_data.get("history"))
+    if len(combined_hist) == len(dst_hist):
+        return None, None
+
+    if len(combined_hist) > 30:
+        kept_dates = sorted(combined_hist.keys(), reverse=True)[:30]
+        combined_hist = {d: combined_hist[d] for d in kept_dates}
+        if combined_hist == dst_hist:
+            return None, None
+
+    merged_dst = dict(dst_data)
+    merged_dst["history"] = combined_hist
+    return "merge", merged_dst
+
+
+def _write_staged_json(dir_fd: int, filename: str, payload_obj: dict) -> int:
+    """Write payload_obj as 0o600 JSON into staged dir_fd with fsync; return byte size."""
+    raw = json.dumps(payload_obj).encode("utf-8")
+    fd = os.open(
+        filename,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=dir_fd,
     )
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            fd = -1
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        return len(raw)
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
 
 def _try_open_rel_dir_nofollow(root_fd: int, rel_dirs: tuple):
@@ -612,6 +690,7 @@ def _recover_existing_state_locked(
                     src_pfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
                     try:
                         action = None
+                        src_name = fname
                         expected_dst_id = None
                         if dst_pfd is None:
                             action = "link"
@@ -622,18 +701,25 @@ def _recover_existing_state_locked(
                                     raise OSError(errno.ELOOP, "Refusing symlink inside state directory", fname)
                                 if not stat.S_ISREG(st_existing.st_mode):
                                     raise OSError(errno.EINVAL, "State entry is not a regular file", fname)
-                                if rel_parts == ("stats.json",) and _should_replace_partial_stats(dst_pfd, src_pfd):
-                                    action = "replace"
-                                    expected_dst_id = (
-                                        st_existing.st_dev,
-                                        st_existing.st_ino,
-                                        st_existing.st_mtime_ns,
-                                        st_existing.st_size,
-                                    )
+                                if rel_parts == ("stats.json",):
+                                    plan_kind, merged_payload = _plan_stats_recovery(dst_pfd, src_pfd)
+                                    if plan_kind == "replace":
+                                        action = "replace"
+                                    elif plan_kind == "merge":
+                                        src_name = f".stats.json.merged.{os.getpid()}.{secrets.token_hex(6)}"
+                                        expected_size = _write_staged_json(src_pfd, src_name, merged_payload)
+                                        action = "replace"
+                                    if action == "replace":
+                                        expected_dst_id = (
+                                            st_existing.st_dev,
+                                            st_existing.st_ino,
+                                            st_existing.st_mtime_ns,
+                                            st_existing.st_size,
+                                        )
                             except FileNotFoundError:
                                 action = "link"
                         if action is not None:
-                            planned_ops.append((rel_dir, fname, expected_size, action, expected_dst_id))
+                            planned_ops.append((rel_dir, src_name, fname, expected_size, action, expected_dst_id))
                     finally:
                         if dst_pfd is not None:
                             os.close(dst_pfd)
@@ -657,29 +743,37 @@ def _recover_existing_state_locked(
                     finally:
                         os.close(cur_fd)
 
-                for rel_dir, fname, expected_size, action, expected_dst_id in planned_ops:
+                for rel_dir, src_name, fname, expected_size, action, expected_dst_id in planned_ops:
                     dst_pfd = _open_rel_dir_nofollow(state_fd, rel_dir)
                     src_pfd = _open_rel_dir_nofollow(staging_fd, rel_dir)
                     try:
-                        st_src = os.lstat(fname, dir_fd=src_pfd)
+                        st_src = os.lstat(src_name, dir_fd=src_pfd)
                         if not stat.S_ISREG(st_src.st_mode) or st_src.st_size != expected_size:
-                            raise OSError(errno.EIO, "Staged recovery file incomplete before publish", fname)
+                            raise OSError(errno.EIO, "Staged recovery file incomplete before publish", src_name)
                         if action == "link":
                             try:
-                                os.link(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                                os.link(src_name, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
                             except FileExistsError:
                                 # Concurrent external writer created this file just before publish; keep it.
                                 continue
                             except OSError as e:
                                 if e.errno not in (errno.EXDEV, errno.EPERM, errno.ENOSYS):
                                     raise
-                                os.replace(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                                os.replace(src_name, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
                         else:
                             st_cur = os.lstat(fname, dir_fd=dst_pfd)
                             cur_id = (st_cur.st_dev, st_cur.st_ino, st_cur.st_mtime_ns, st_cur.st_size)
-                            if cur_id != expected_dst_id and not _should_replace_partial_stats(dst_pfd, src_pfd):
-                                continue
-                            os.replace(fname, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
+                            publish_name = src_name
+                            if cur_id != expected_dst_id:
+                                fresh_kind, fresh_merged = _plan_stats_recovery(dst_pfd, src_pfd)
+                                if fresh_kind is None:
+                                    continue
+                                if fresh_kind == "replace":
+                                    publish_name = fname
+                                else:
+                                    publish_name = f".stats.json.merged.{os.getpid()}.{secrets.token_hex(6)}"
+                                    _write_staged_json(src_pfd, publish_name, fresh_merged)
+                            os.replace(publish_name, fname, src_dir_fd=src_pfd, dst_dir_fd=dst_pfd)
                         os.fsync(dst_pfd)
                     finally:
                         os.close(dst_pfd)
@@ -2307,18 +2401,38 @@ def run_self_check():
                 "2025-12-31": {"down": 100, "up": 200, "total": 300}
             }
 
-        # Existing non-empty stats.json without marker is preserved (not overwritten)
+        # Existing nonzero stats.json preserves current counters & apps while importing missing legacy dates
         preserve_parent = tmp_path / "preserve_existing"
         preserve_legacy = preserve_parent / "bandwhich-usage"
         preserve_state = preserve_parent / "theju-bot.bandwidth"
         preserve_legacy.mkdir(parents=True, mode=0o700)
         preserve_state.mkdir(parents=True, mode=0o700)
-        (preserve_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
-        newer_payload = {"date": get_today_str(), "today_down": 9999, "today_up": 111, "apps": {}, "history": {}}
+        older_active_legacy = {
+            "date": "2026-01-01",
+            "today_down": 555,
+            "today_up": 66,
+            "apps": {"firefox": {"down": 555, "up": 66}},
+            "history": {"2025-12-31": {"down": 100, "up": 200, "total": 300}},
+        }
+        (preserve_legacy / "stats.json").write_text(json.dumps(older_active_legacy), encoding="utf-8")
+        newer_payload = {
+            "date": get_today_str(),
+            "today_down": 9999,
+            "today_up": 111,
+            "apps": {"curl": {"down": 9999, "up": 111}},
+            "history": {},
+        }
         (preserve_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
         init_state_dir(preserve_state, preserve_legacy)
         assert (preserve_state / MIGRATION_MARKER).is_file()
-        assert json.loads((preserve_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
+        merged_preserve = json.loads((preserve_state / "stats.json").read_text(encoding="utf-8"))
+        assert merged_preserve["today_down"] == 9999
+        assert merged_preserve["today_up"] == 111
+        assert merged_preserve["apps"] == {"curl": {"down": 9999, "up": 111}}
+        assert merged_preserve["history"] == {
+            "2025-12-31": {"down": 100, "up": 200, "total": 300},
+            "2026-01-01": {"down": 555, "up": 66, "total": 621},
+        }
 
         # Bounded recovery reads reject oversized stats.json without OOM and preserve both files
         limit_dir = tmp_path / "bounded_read"
@@ -2380,7 +2494,7 @@ def run_self_check():
                 "2025-12-31": {"down": 100, "up": 200, "total": 300}
             }
 
-        # Valid non-placeholder dst stats.json succeeds without loading oversized legacy stats.json
+        # Nonzero dst with oversized (>1 MiB) legacy stats.json fails closed without marking .migrated
         valid_dst_parent = tmp_path / "valid_dst_huge_src"
         valid_dst_legacy = valid_dst_parent / "bandwhich-usage"
         valid_dst_state = valid_dst_parent / "theju-bot.bandwidth"
@@ -2388,8 +2502,13 @@ def run_self_check():
         valid_dst_state.mkdir(parents=True, mode=0o700)
         (valid_dst_legacy / "stats.json").write_text('{"pad": "' + ("x" * MAX_RECOVERY_STATS_BYTES) + '"}', encoding="utf-8")
         (valid_dst_state / "stats.json").write_text(json.dumps(newer_payload), encoding="utf-8")
-        init_state_dir(valid_dst_state, valid_dst_legacy)
-        assert (valid_dst_state / MIGRATION_MARKER).is_file()
+        valid_dst_efbig = False
+        try:
+            init_state_dir(valid_dst_state, valid_dst_legacy)
+        except OSError as exc:
+            valid_dst_efbig = exc.errno == errno.EFBIG
+        assert valid_dst_efbig is True
+        assert not os.path.lexists(valid_dst_state / MIGRATION_MARKER)
         assert json.loads((valid_dst_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 9999
 
         # Interrupted recovery uses dedicated staging dir without deleting unrelated dotfiles, & retries cleanly
@@ -2459,7 +2578,8 @@ def run_self_check():
             assert (race_wr_state / MIGRATION_MARKER).is_file()
             saved = json.loads((race_wr_state / "stats.json").read_text(encoding="utf-8"))
             assert saved["today_down"] == 7777 and saved["history"] == {
-                "2026-01-05": {"down": 50, "up": 60, "total": 110}
+                "2026-01-05": {"down": 50, "up": 60, "total": 110},
+                "2025-12-31": {"down": 100, "up": 200, "total": 300},
             }
             assert (race_wr_state / "config.json").read_text(encoding="utf-8") == '{"unit": "MB"}'
 
@@ -2511,7 +2631,12 @@ def run_self_check():
         assert writer_proc.returncode == 0, x_err
         assert x_out.strip() == "saved"
         assert (xproc_state / MIGRATION_MARKER).is_file()
-        assert json.loads((xproc_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 8888
+        xproc_saved = json.loads((xproc_state / "stats.json").read_text(encoding="utf-8"))
+        assert xproc_saved["today_down"] == 8888
+        assert xproc_saved["history"] == {
+            "2026-01-06": {"down": 80, "up": 90, "total": 170},
+            "2025-12-31": {"down": 100, "up": 200, "total": 300},
+        }
 
         # Daemon-lock coordination: recovery is deferred while a live daemon holds daemon.lock,
         # and runs cleanly once daemon.lock is held by startup before load_state() resumes collection.
@@ -2553,6 +2678,47 @@ def run_self_check():
                 os.close(new_daemon_fd)
         finally:
             os.close(dlock_fd_dir)
+
+        # Ordinary nonzero counters saved by old collector before exit are preserved + missing legacy dates imported
+        dlock_nz_parent = tmp_path / "daemon_lock_nonzero_exit"
+        dlock_nz_legacy = dlock_nz_parent / "bandwhich-usage"
+        dlock_nz_state = dlock_nz_parent / "theju-bot.bandwidth"
+        dlock_nz_legacy.mkdir(parents=True, mode=0o700)
+        dlock_nz_state.mkdir(parents=True, mode=0o700)
+        (dlock_nz_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        dlock_nz_dfd = _open_dir_nofollow(dlock_nz_state)
+        try:
+            old_dfd_lock = acquire_daemon_lock(dir_fd=dlock_nz_dfd)
+            assert old_dfd_lock is not None
+            try:
+                init_state_dir(dlock_nz_state, dlock_nz_legacy)
+                assert not os.path.lexists(dlock_nz_state / MIGRATION_MARKER)
+                save_state(
+                    {
+                        "date": get_today_str(),
+                        "today_down": 555,
+                        "today_up": 77,
+                        "apps": {"zen-bin": {"down": 555, "up": 77}},
+                        "history": {},
+                    },
+                    dir_fd=dlock_nz_dfd,
+                )
+            finally:
+                os.close(old_dfd_lock)
+
+            next_dfd_lock = acquire_daemon_lock(dir_fd=dlock_nz_dfd)
+            assert next_dfd_lock is not None
+            try:
+                init_state_dir(dlock_nz_state, dlock_nz_legacy, _held_daemon_lock_fd=next_dfd_lock)
+                assert (dlock_nz_state / MIGRATION_MARKER).is_file()
+                nz_state = load_state(dir_fd=dlock_nz_dfd)
+                assert nz_state["today_down"] == 555 and nz_state["today_up"] == 77
+                assert nz_state["apps"] == {"zen-bin": {"down": 555, "up": 77}}
+                assert nz_state["history"] == {"2025-12-31": {"down": 100, "up": 200, "total": 300}}
+            finally:
+                os.close(next_dfd_lock)
+        finally:
+            os.close(dlock_nz_dfd)
 
         # End-to-end run_daemon CLI test when recovery was blocked by an active daemon and then restarted
         dcli_home = tmp_path / "daemon_cli_recovery"
