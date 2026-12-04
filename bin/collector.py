@@ -156,7 +156,7 @@ def _verify_non_symlink_state_paths(state_path: Path):
 STATE_WRITER_LOCK = ".stats.lock"
 
 
-def _open_exclusive_lock(dir_fd: int, lock_name: str) -> int:
+def _open_exclusive_lock(dir_fd: int, lock_name: str, nonblocking: bool = False) -> int:
     """Open and exclusively lock a regular 0o600 lock file under a verified dir_fd."""
     if not lock_name or lock_name in (".", ".."):
         raise OSError(errno.EINVAL, "Invalid lock file name", lock_name)
@@ -180,7 +180,8 @@ def _open_exclusive_lock(dir_fd: int, lock_name: str) -> int:
         if not stat.S_ISREG(st.st_mode):
             raise OSError(errno.EINVAL, "Lock path is not a regular file", lock_name)
         os.fchmod(lock_fd, 0o600)
-        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        flags = fcntl.LOCK_EX | (fcntl.LOCK_NB if nonblocking else 0)
+        fcntl.flock(lock_fd, flags)
         return lock_fd
     except Exception:
         os.close(lock_fd)
@@ -197,6 +198,16 @@ def _open_migrate_lock(parent_fd: int, state_name: str) -> int:
 def _open_state_writer_lock(state_fd: int) -> int:
     """Serialize stats.json reads/writes/recovery under a verified state dir_fd."""
     return _open_exclusive_lock(state_fd, STATE_WRITER_LOCK)
+
+
+def _try_acquire_daemon_lock_nonblocking(state_fd: int):
+    """Acquire daemon.lock without blocking or truncating it; return None if a live daemon holds it."""
+    try:
+        return _open_exclusive_lock(state_fd, "daemon.lock", nonblocking=True)
+    except OSError as e:
+        if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+            return None
+        raise
 
 
 def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
@@ -551,16 +562,38 @@ def _try_open_rel_dir_nofollow(root_fd: int, rel_dirs: tuple):
         raise
 
 
-def _recover_existing_state_locked(legacy_path: Path, state_path: Path, parent_fd: int, _post_stage_hook=None):
-    """Recover missing legacy state from dedicated staging_path, coordinated with state writer lock."""
+def _recover_existing_state_locked(
+    legacy_path: Path,
+    state_path: Path,
+    parent_fd: int,
+    _post_stage_hook=None,
+    _held_daemon_lock_fd=None,
+):
+    """Recover missing legacy state from dedicated staging_path, coordinated with daemon.lock and .stats.lock."""
     if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
         return
 
     state_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
     staging_path = None
+    own_daemon_lock_fd = None
     try:
         if _has_migration_marker(state_fd):
             return
+
+        if _held_daemon_lock_fd is not None:
+            st_link = os.lstat("daemon.lock", dir_fd=state_fd)
+            if stat.S_ISLNK(st_link.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlinked daemon.lock", "daemon.lock")
+            if not stat.S_ISREG(st_link.st_mode):
+                raise OSError(errno.EINVAL, "daemon.lock is not a regular file", "daemon.lock")
+            st_held = os.fstat(_held_daemon_lock_fd)
+            if (st_held.st_dev, st_held.st_ino) != (st_link.st_dev, st_link.st_ino):
+                raise OSError(errno.EINVAL, "Held daemon.lock fd mismatch", "daemon.lock")
+        else:
+            own_daemon_lock_fd = _try_acquire_daemon_lock_nonblocking(state_fd)
+            if own_daemon_lock_fd is None:
+                # Defer recovery while an active collector holds daemon.lock so it cannot clobber recovered state.
+                return
 
         staging_path, expected_dirs, expected_files = _stage_legacy_tree(legacy_path, state_path, parent_fd)
 
@@ -659,6 +692,11 @@ def _recover_existing_state_locked(legacy_path: Path, state_path: Path, parent_f
         enforce_private_permissions(state_path)
         _write_migration_marker(state_fd)
     finally:
+        if own_daemon_lock_fd is not None:
+            try:
+                os.close(own_daemon_lock_fd)
+            except OSError:
+                pass
         os.close(state_fd)
         if staging_path is not None and os.path.lexists(staging_path):
             shutil.rmtree(staging_path, ignore_errors=True)
@@ -758,7 +796,7 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=Non
         os.close(parent_fd)
 
 
-def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None):
+def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None, _held_daemon_lock_fd=None):
     """Ensure existing real state_dir is owner-only and complete, or migrate from legacy_dir under lock."""
     state_path = Path(state_dir)
     legacy_path = Path(legacy_dir)
@@ -784,6 +822,7 @@ def init_state_dir(state_dir: Path, legacy_dir: Path, _post_stage_hook=None):
                 state_path,
                 parent_fd,
                 _post_stage_hook=_post_stage_hook,
+                _held_daemon_lock_fd=_held_daemon_lock_fd,
             )
         except FileNotFoundError:
             _migrate_legacy_state_locked(
@@ -1443,6 +1482,13 @@ def run_daemon():
             running_pid = _read_lock_pid(state_dir_fd)
             sys.stderr.write(f"Bandwidth collector daemon is already running (PID {running_pid}). Exiting.\n")
             sys.exit(0)
+
+        # Complete any deferred legacy recovery under daemon.lock before loading collection state.
+        try:
+            init_state_dir(STATE_DIR, LEGACY_DIR, _held_daemon_lock_fd=lock_fd)
+        except OSError as e:
+            sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
+            sys.exit(1)
 
         # Terminate automatically if parent process (e.g. Quickshell) exits
         _set_pdeathsig()
@@ -2466,6 +2512,101 @@ def run_self_check():
         assert x_out.strip() == "saved"
         assert (xproc_state / MIGRATION_MARKER).is_file()
         assert json.loads((xproc_state / "stats.json").read_text(encoding="utf-8"))["today_down"] == 8888
+
+        # Daemon-lock coordination: recovery is deferred while a live daemon holds daemon.lock,
+        # and runs cleanly once daemon.lock is held by startup before load_state() resumes collection.
+        dlock_parent = tmp_path / "daemon_lock_coord"
+        dlock_legacy = dlock_parent / "bandwhich-usage"
+        dlock_state = dlock_parent / "theju-bot.bandwidth"
+        dlock_legacy.mkdir(parents=True, mode=0o700)
+        dlock_state.mkdir(parents=True, mode=0o700)
+        (dlock_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+
+        dlock_fd_dir = _open_dir_nofollow(dlock_state)
+        try:
+            held_daemon_fd = acquire_daemon_lock(dir_fd=dlock_fd_dir)
+            assert held_daemon_fd is not None
+            try:
+                # Simulate status startup while active daemon still holds daemon.lock
+                init_state_dir(dlock_state, dlock_legacy)
+                assert not os.path.lexists(dlock_state / MIGRATION_MARKER)
+                assert not os.path.lexists(dlock_state / "stats.json")
+
+                # Active daemon saves an all-zero tick on its old in-memory state before exiting
+                save_state(
+                    {"date": get_today_str(), "today_down": 0, "today_up": 0, "apps": {}, "history": {}},
+                    dir_fd=dlock_fd_dir,
+                )
+            finally:
+                os.close(held_daemon_fd)
+
+            # Next daemon startup acquires daemon.lock, recovers under held lock, then loads recovered state
+            new_daemon_fd = acquire_daemon_lock(dir_fd=dlock_fd_dir)
+            assert new_daemon_fd is not None
+            try:
+                init_state_dir(dlock_state, dlock_legacy, _held_daemon_lock_fd=new_daemon_fd)
+                assert (dlock_state / MIGRATION_MARKER).is_file()
+                resumed_state = load_state(dir_fd=dlock_fd_dir)
+                assert resumed_state["history"] == {"2025-12-31": {"down": 100, "up": 200, "total": 300}}
+                assert resumed_state["apps"] == {"curl": {"down": 4242, "up": 1337}}
+            finally:
+                os.close(new_daemon_fd)
+        finally:
+            os.close(dlock_fd_dir)
+
+        # End-to-end run_daemon CLI test when recovery was blocked by an active daemon and then restarted
+        dcli_home = tmp_path / "daemon_cli_recovery"
+        dcli_omarchy = dcli_home / ".local" / "state" / "omarchy"
+        dcli_legacy = dcli_omarchy / "bandwhich-usage"
+        dcli_state = dcli_omarchy / "theju-bot.bandwidth"
+        dcli_legacy.mkdir(parents=True, mode=0o700)
+        dcli_state.mkdir(parents=True, mode=0o700)
+        (dcli_legacy / "stats.json").write_text(json.dumps(legacy_payload), encoding="utf-8")
+        (dcli_state / "stats.json").write_text(
+            json.dumps({"date": get_today_str(), "today_down": 0, "today_up": 0, "apps": {}, "history": {}}),
+            encoding="utf-8",
+        )
+        dcli_env = os.environ.copy()
+        dcli_env["HOME"] = str(dcli_home)
+
+        dcli_dfd = _open_dir_nofollow(dcli_state)
+        try:
+            blocking_dlock = acquire_daemon_lock(dir_fd=dcli_dfd)
+            assert blocking_dlock is not None
+            try:
+                cli_status_while_locked = subprocess.run(
+                    [sys.executable, str(Path(__file__).resolve()), "status"],
+                    env=dcli_env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                assert cli_status_while_locked.returncode == 0, cli_status_while_locked.stderr
+                assert not os.path.lexists(dcli_state / MIGRATION_MARKER)
+            finally:
+                os.close(blocking_dlock)
+        finally:
+            os.close(dcli_dfd)
+
+        cli_daemon_proc = subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()), "daemon"],
+            env=dcli_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and not (dcli_state / MIGRATION_MARKER).exists():
+                time.sleep(0.05)
+            assert (dcli_state / MIGRATION_MARKER).is_file()
+        finally:
+            cli_daemon_proc.terminate()
+            cli_daemon_proc.communicate(timeout=5)
+
+        final_cli_state = json.loads((dcli_state / "stats.json").read_text(encoding="utf-8"))
+        assert final_cli_state["history"] == {"2025-12-31": {"down": 100, "up": 200, "total": 300}}
+        assert final_cli_state["apps"] == {"curl": {"down": 4242, "up": 1337}}
 
         # Cross-process concurrent migration race tests:
         # 1) Concurrent init_state_dir + ensure_state_dir_fd (daemon/status startup)
