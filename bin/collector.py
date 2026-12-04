@@ -3,13 +3,15 @@ import os
 import sys
 import errno
 import json
+import math
 import time
 import re
+import select
+import secrets
 import shutil
 import subprocess
 import fcntl
 import signal
-import atexit
 import ctypes
 import socket
 import stat
@@ -22,6 +24,28 @@ os.umask(0o077)
 
 STATE_DIR = Path.home() / ".local/state/omarchy/theju-bot.bandwidth"
 LEGACY_DIR = Path.home() / ".local/state/omarchy/bandwhich-usage"
+STATE_FILE = STATE_DIR / "stats.json"
+LOCK_FILE = STATE_DIR / "daemon.lock"
+TRUSTED_BANDWHICH_PATHS = (
+    "/usr/bin/bandwhich",
+    "/usr/local/bin/bandwhich",
+    "/bin/bandwhich",
+)
+MAX_ERR_LOG_BYTES = 65536
+
+try:
+    _LIBC = ctypes.CDLL("libc.so.6")
+except Exception:
+    _LIBC = None
+
+
+def _set_pdeathsig():
+    """Ensure child processes receive SIGTERM if their parent dies (even on SIGKILL)."""
+    if _LIBC is not None:
+        try:
+            _LIBC.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
+        except Exception:
+            pass
 
 
 def _open_dir_nofollow(path, dir_fd=None):
@@ -120,28 +144,75 @@ def enforce_private_permissions(root: Path):
         raise
 
 
-def migrate_legacy_state(legacy_dir: Path, state_dir: Path):
-    """Migrate legacy state into an owner-only directory without copying legacy modes."""
+def _verify_non_symlink_state_paths(state_path: Path):
+    """Fail closed if state_path or its parent directory is a symlink."""
+    if state_path.parent.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlinked state parent directory", os.fspath(state_path.parent))
+    if state_path.is_symlink():
+        raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+
+
+def ensure_state_dir_fd(state_dir: Path = STATE_DIR) -> int:
+    """Safely create state_dir (0o700) if absent and return a verified O_NOFOLLOW dir_fd."""
+    state_path = Path(state_dir)
+    _verify_non_symlink_state_paths(state_path)
+
+    parent_path = state_path.parent
+    if not os.path.lexists(parent_path):
+        os.makedirs(parent_path, mode=0o700, exist_ok=True)
+    _verify_non_symlink_state_paths(state_path)
+
+    parent_fd = _open_dir_nofollow(parent_path)
+    try:
+        try:
+            st_child = os.lstat(state_path.name, dir_fd=parent_fd)
+            if stat.S_ISLNK(st_child.st_mode):
+                raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+        except FileNotFoundError:
+            try:
+                os.mkdir(state_path.name, 0o700, dir_fd=parent_fd)
+            except FileExistsError:
+                pass
+        dir_fd = _open_dir_nofollow(state_path.name, dir_fd=parent_fd)
+        try:
+            os.fchmod(dir_fd, 0o700)
+            return dir_fd
+        except Exception:
+            os.close(dir_fd)
+            raise
+    finally:
+        os.close(parent_fd)
+
+
+def migrate_legacy_state(legacy_dir: Path, state_dir: Path, _post_stage_hook=None):
+    """Migrate legacy state via a 0o700 staging directory and atomic rename."""
     legacy_path = Path(legacy_dir)
     state_path = Path(state_dir)
-    if (
-        os.path.lexists(state_path)
-        or state_path.is_symlink()
-        or not os.path.lexists(legacy_path)
-        or legacy_path.is_symlink()
-        or (os.path.lexists(state_path.parent) and state_path.parent.is_symlink())
-    ):
+    _verify_non_symlink_state_paths(state_path)
+
+    if os.path.lexists(state_path):
         return
+    if not os.path.lexists(legacy_path) or legacy_path.is_symlink() or not legacy_path.is_dir():
+        return
+
     src_root_fd = None
     dst_root_fd = None
+    parent_fd = None
+    staging_path = None
     stack = []
     try:
         src_root_fd = _open_dir_nofollow(legacy_path)
-        os.makedirs(state_path.parent, mode=0o700, exist_ok=True)
-        if state_path.parent.is_symlink():
-            return
-        os.mkdir(state_path, 0o700)
-        dst_root_fd = _open_dir_nofollow(state_path)
+        if not os.path.lexists(state_path.parent):
+            os.makedirs(state_path.parent, mode=0o700, exist_ok=True)
+        _verify_non_symlink_state_paths(state_path)
+        parent_fd = _open_dir_nofollow(state_path.parent)
+
+        staging_str = tempfile.mkdtemp(
+            prefix=f".{state_path.name}.migrate.",
+            dir=os.fspath(state_path.parent),
+        )
+        staging_path = Path(staging_str)
+        dst_root_fd = _open_dir_nofollow(staging_path.name, dir_fd=parent_fd)
         os.fchmod(dst_root_fd, 0o700)
 
         st_src_root = os.fstat(src_root_fd)
@@ -200,24 +271,37 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path):
                                 raise
                             with os.fdopen(src_file_fd, "rb") as src_f, os.fdopen(dst_file_fd, "wb") as dst_f:
                                 shutil.copyfileobj(src_f, dst_f)
+                                dst_f.flush()
+                                os.fsync(dst_f.fileno())
+                os.fsync(cur_dst_fd)
             finally:
                 os.close(cur_src_fd)
                 os.close(cur_dst_fd)
 
-        enforce_private_permissions(state_path)
-    except Exception:
-        pass
+        enforce_private_permissions(staging_path)
+        if _post_stage_hook is not None:
+            _post_stage_hook(staging_path, state_path)
+
+        if os.path.lexists(state_path):
+            if state_path.is_symlink():
+                raise OSError(errno.ELOOP, "Refusing symlinked state directory", os.fspath(state_path))
+            return
+
+        try:
+            os.rename(staging_path.name, state_path.name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+            os.fsync(parent_fd)
+            staging_path = None
+        except OSError as e:
+            if e.errno in (errno.EEXIST, errno.ENOTEMPTY):
+                return
+            raise
     finally:
-        if src_root_fd is not None:
-            try:
-                os.close(src_root_fd)
-            except OSError:
-                pass
-        if dst_root_fd is not None:
-            try:
-                os.close(dst_root_fd)
-            except OSError:
-                pass
+        for fd in (src_root_fd, dst_root_fd, parent_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
         while stack:
             s_fd, d_fd = stack.pop()
             for fd in (s_fd, d_fd):
@@ -225,26 +309,18 @@ def migrate_legacy_state(legacy_dir: Path, state_dir: Path):
                     os.close(fd)
                 except OSError:
                     pass
+        if staging_path is not None and os.path.lexists(staging_path):
+            shutil.rmtree(staging_path, ignore_errors=True)
 
 
 def init_state_dir(state_dir: Path, legacy_dir: Path):
     """Ensure existing real state_dir is owner-only, or migrate from real legacy_dir."""
-    if state_dir.is_symlink():
-        return
-    if state_dir.exists():
-        try:
-            enforce_private_permissions(state_dir)
-        except Exception:
-            pass
+    state_path = Path(state_dir)
+    _verify_non_symlink_state_paths(state_path)
+    if os.path.lexists(state_path):
+        enforce_private_permissions(state_path)
     else:
-        migrate_legacy_state(legacy_dir, state_dir)
-
-
-# Ensure existing state directory is restricted to owner
-init_state_dir(STATE_DIR, LEGACY_DIR)
-
-STATE_FILE = STATE_DIR / "stats.json"
-LOCK_FILE = STATE_DIR / "daemon.lock"
+        migrate_legacy_state(legacy_dir, state_path)
 
 # Known local proxy and tunnel daemons that forward other applications' traffic.
 # Counting both the client application and the local proxy core causes double-counting
@@ -362,71 +438,106 @@ def normalize_app_name(name):
         return "antigravity"
     return n
 
-def sanitize_state(data):
+def _coerce_nonneg_int(val, field_name: str) -> int:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+        raise ValueError(f"Invalid non-negative integer for {field_name}")
+    return int(val)
+
+
+def _coerce_nonneg_float(val, field_name: str) -> float:
+    if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val < 0:
+        raise ValueError(f"Invalid non-negative number for {field_name}")
+    return float(val)
+
+
+def _validate_iso_date(val, field_name: str) -> str:
+    if not isinstance(val, str):
+        raise ValueError(f"Invalid ISO date string for {field_name}")
+    date.fromisoformat(val)
+    return val
+
+
+def sanitize_state(data, require_date: bool = False):
     if not isinstance(data, dict):
-        return data
-    apps = data.get("apps", {})
-    for bad_name in list(apps.keys()):
-        if bad_name.lower() in PROXY_DAEMONS or bad_name == "<UNKNOWN>":
-            del apps[bad_name]
-    # Merge any legacy "language_server" entries into "antigravity"
-    if "language_server" in apps:
-        ls_rec = apps.pop("language_server")
-        ag_rec = apps.setdefault("antigravity", {"down": 0, "up": 0})
-        ag_rec["down"] += ls_rec.get("down", 0)
-        ag_rec["up"] += ls_rec.get("up", 0)
+        raise ValueError("State root must be a JSON object")
+
+    if "date" in data:
+        _validate_iso_date(data["date"], "date")
+    elif require_date:
+        raise ValueError("Missing required 'date' field")
+
+    for int_field in ("today_down", "today_up", "current_up_bps", "current_down_bps"):
+        if int_field in data:
+            data[int_field] = _coerce_nonneg_int(data[int_field], int_field)
+
+    if "last_tick_time" in data:
+        data["last_tick_time"] = _coerce_nonneg_float(data["last_tick_time"], "last_tick_time")
+
+    for str_field in ("status", "error", "error_type"):
+        if str_field in data and not isinstance(data[str_field], str):
+            raise ValueError(f"Invalid string for {str_field}")
+
+    if "apps" in data:
+        apps_raw = data["apps"]
+        if not isinstance(apps_raw, dict):
+            raise ValueError("State 'apps' must be an object")
+        cleaned_apps = {}
+        for app_name, rec in apps_raw.items():
+            if not isinstance(app_name, str) or not isinstance(rec, dict):
+                raise ValueError("Invalid app entry in state 'apps'")
+            d_val = _coerce_nonneg_int(rec.get("down", 0), f"apps[{app_name}].down")
+            u_val = _coerce_nonneg_int(rec.get("up", 0), f"apps[{app_name}].up")
+            if app_name.lower() in PROXY_DAEMONS or app_name == "<UNKNOWN>":
+                continue
+            target_name = "antigravity" if app_name == "language_server" else app_name
+            merged = cleaned_apps.setdefault(target_name, {"down": 0, "up": 0})
+            merged["down"] += d_val
+            merged["up"] += u_val
+        data["apps"] = cleaned_apps
+
+    if "history" in data:
+        hist_raw = data["history"]
+        if not isinstance(hist_raw, dict):
+            raise ValueError("State 'history' must be an object")
+        cleaned_hist = {}
+        for day_key, rec in hist_raw.items():
+            _validate_iso_date(day_key, "history key")
+            if not isinstance(rec, dict):
+                raise ValueError(f"Invalid history record for {day_key}")
+            d_val = _coerce_nonneg_int(rec.get("down", 0), f"history[{day_key}].down")
+            u_val = _coerce_nonneg_int(rec.get("up", 0), f"history[{day_key}].up")
+            t_val = _coerce_nonneg_int(rec.get("total", d_val + u_val), f"history[{day_key}].total")
+            cleaned_hist[day_key] = {"down": d_val, "up": u_val, "total": t_val}
+        data["history"] = cleaned_hist
+
+    if "current_rates" in data:
+        rates_raw = data["current_rates"]
+        if not isinstance(rates_raw, dict):
+            raise ValueError("State 'current_rates' must be an object")
+        cleaned_rates = {}
+        for app_name, rec in rates_raw.items():
+            if not isinstance(app_name, str) or not isinstance(rec, dict):
+                raise ValueError("Invalid entry in state 'current_rates'")
+            u_val = _coerce_nonneg_int(rec.get("up", 0), f"current_rates[{app_name}].up")
+            d_val = _coerce_nonneg_int(rec.get("down", 0), f"current_rates[{app_name}].down")
+            cleaned_rates[app_name] = {"up": u_val, "down": d_val}
+        data["current_rates"] = cleaned_rates
+
     return data
+
 
 CONN_REGEX = re.compile(
     r'connection:\s+<\d+>\s+<([^>]+)>:(\d+)\s+=>\s+(\S+?):(\d+)\s+\((\w+)\)\s+up/down\s+Bps:\s+(\d+)/(\d+)\s+process:\s+"([^"]+)"'
 )
 
+
 def get_today_str():
     return date.today().isoformat()
 
-def load_state():
-    STATE_DIR.mkdir(parents=True, exist_ok=True)
-    today = get_today_str()
-    if STATE_FILE.exists():
-        try:
-            with open(STATE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                data = sanitize_state(data)
-                file_date = data.get("date", today)
-                history = data.get("history", {})
 
-                if file_date != today:
-                    prev_down = data.get("today_down", 0)
-                    prev_up = data.get("today_up", 0)
-                    if prev_down > 0 or prev_up > 0:
-                        history[file_date] = {
-                            "down": prev_down,
-                            "up": prev_up,
-                            "total": prev_down + prev_up
-                        }
-
-                    sorted_dates = sorted(history.keys(), reverse=True)
-                    if len(sorted_dates) > 30:
-                        history = {d: history[d] for d in sorted_dates[:30]}
-
-                    data = {
-                        "date": today,
-                        "today_down": 0,
-                        "today_up": 0,
-                        "apps": {},
-                        "history": history,
-                        "status": data.get("status", "ok"),
-                        "current_up_bps": 0,
-                        "current_down_bps": 0,
-                        "current_rates": {}
-                    }
-                else:
-                    if "history" not in data:
-                        data["history"] = {}
-                return data
-        except Exception:
-            pass
-
+def _build_default_state(today: str = None) -> dict:
+    if today is None:
+        today = get_today_str()
     return {
         "date": today,
         "today_down": 0,
@@ -436,48 +547,275 @@ def load_state():
         "status": "ok",
         "current_up_bps": 0,
         "current_down_bps": 0,
-        "current_rates": {}
+        "current_rates": {},
     }
 
-def save_state(state):
-    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp_file = STATE_FILE.with_suffix(".tmp")
+
+def _quarantine_corrupt_state(dir_fd: int):
+    ts = int(time.time())
+    for suffix in range(100):
+        name = f"stats.json.corrupt.{ts}" if suffix == 0 else f"stats.json.corrupt.{ts}.{suffix}"
+        try:
+            os.lstat(name, dir_fd=dir_fd)
+            continue
+        except FileNotFoundError:
+            try:
+                os.rename("stats.json", name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+                os.fsync(dir_fd)
+                return name
+            except FileNotFoundError:
+                return None
+    return None
+
+
+def load_state(dir_fd: int = None):
+    today = get_today_str()
+    own_dir_fd = False
+    if dir_fd is None:
+        dir_fd = ensure_state_dir_fd(STATE_DIR)
+        own_dir_fd = True
+
     try:
-        fd = os.open(tmp_file, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        with open(fd, "w", encoding="utf-8") as f:
+        try:
+            fd = os.open("stats.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        except FileNotFoundError:
+            return _build_default_state(today)
+
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                raise OSError(errno.EINVAL, "stats.json is not a regular file")
+            with os.fdopen(fd, "r", encoding="utf-8") as f:
+                fd = -1
+                raw_text = f.read()
+        finally:
+            if fd >= 0:
+                os.close(fd)
+
+        try:
+            data = json.loads(raw_text)
+            data = sanitize_state(data, require_date=True)
+        except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as e:
+            quarantined = _quarantine_corrupt_state(dir_fd)
+            sys.stderr.write(f"Quarantined corrupt stats.json ({quarantined or 'failed'}): {e}\n")
+            return _build_default_state(today)
+
+        file_date = data.get("date", today)
+        history = data.get("history", {})
+
+        if file_date != today:
+            prev_down = data.get("today_down", 0)
+            prev_up = data.get("today_up", 0)
+            if prev_down > 0 or prev_up > 0:
+                history[file_date] = {
+                    "down": prev_down,
+                    "up": prev_up,
+                    "total": prev_down + prev_up,
+                }
+
+            sorted_dates = sorted(history.keys(), reverse=True)
+            if len(sorted_dates) > 30:
+                history = {d: history[d] for d in sorted_dates[:30]}
+
+            return {
+                "date": today,
+                "today_down": 0,
+                "today_up": 0,
+                "apps": {},
+                "history": history,
+                "status": data.get("status", "ok"),
+                "current_up_bps": 0,
+                "current_down_bps": 0,
+                "current_rates": {},
+            }
+
+        data.setdefault("today_down", 0)
+        data.setdefault("today_up", 0)
+        data.setdefault("apps", {})
+        data.setdefault("history", {})
+        data.setdefault("status", "ok")
+        data.setdefault("current_up_bps", 0)
+        data.setdefault("current_down_bps", 0)
+        data.setdefault("current_rates", {})
+        return data
+    finally:
+        if own_dir_fd:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
+
+
+def save_state(state, dir_fd: int = None):
+    own_dir_fd = False
+    if dir_fd is None:
+        dir_fd = ensure_state_dir_fd(STATE_DIR)
+        own_dir_fd = True
+
+    tmp_name = None
+    fd = -1
+    try:
+        for _ in range(16):
+            candidate = f".stats.json.tmp.{os.getpid()}.{secrets.token_hex(8)}"
+            try:
+                fd = os.open(
+                    candidate,
+                    os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    0o600,
+                    dir_fd=dir_fd,
+                )
+                tmp_name = candidate
+                break
+            except FileExistsError:
+                continue
+        if tmp_name is None or fd < 0:
+            raise OSError(errno.EEXIST, "Unable to create unique temporary state file")
+
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            fd = -1
             json.dump(state, f)
-        os.replace(tmp_file, STATE_FILE)
+            f.flush()
+            os.fsync(f.fileno())
+
+        os.replace(tmp_name, "stats.json", src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        tmp_name = None
+        os.fsync(dir_fd)
     except Exception as e:
         sys.stderr.write(f"Error saving state: {e}\n")
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=dir_fd)
+            except OSError:
+                pass
+        if own_dir_fd:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
-def acquire_daemon_lock():
-    STATE_DIR.mkdir(mode=0o700, parents=True, exist_ok=True)
+
+def acquire_daemon_lock(dir_fd: int = None):
+    own_dir_fd = False
+    if dir_fd is None:
+        dir_fd = ensure_state_dir_fd(STATE_DIR)
+        own_dir_fd = True
+
+    lock_fd = None
     try:
-        lock_fd = os.open(LOCK_FILE, os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(
+            "daemon.lock",
+            os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o600,
+            dir_fd=dir_fd,
+        )
+        st = os.fstat(lock_fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "daemon.lock is not a regular file")
+        os.fchmod(lock_fd, 0o600)
         fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         os.ftruncate(lock_fd, 0)
         os.write(lock_fd, f"{os.getpid()}\n".encode("utf-8"))
+        os.fsync(lock_fd)
         return lock_fd
-    except (BlockingIOError, OSError):
+    except (BlockingIOError, OSError) as e:
+        if lock_fd is not None:
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        if isinstance(e, OSError) and e.errno in (errno.ELOOP, errno.EINVAL, errno.ENOTDIR):
+            raise
         return None
+    finally:
+        if own_dir_fd:
+            try:
+                os.close(dir_fd)
+            except OSError:
+                pass
 
-def check_bandwhich(probe=False):
-    bandwhich_path = shutil.which("bandwhich")
+
+def _read_lock_pid(dir_fd: int) -> str:
+    fd = -1
+    try:
+        fd = os.open("daemon.lock", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return "unknown"
+        raw = os.read(fd, 64).decode("utf-8", errors="replace").strip()
+        return raw or "unknown"
+    except Exception:
+        return "unknown"
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _permission_error_message(bandwhich_path: str) -> str:
+    return (
+        f"Insufficient permissions. Run: sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
+        f"{bandwhich_path} (on multi-user systems, also run: sudo groupadd -f bandwhich && "
+        f"sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich {bandwhich_path} && "
+        f"sudo chmod 750 {bandwhich_path})"
+    )
+
+
+def resolve_bandwhich_binary(candidates=TRUSTED_BANDWHICH_PATHS, stat_fn=os.lstat):
+    """Resolve bandwhich from trusted root-owned system paths without following symlinks."""
+    for candidate in candidates:
+        try:
+            st = stat_fn(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if st.st_uid != 0:
+            continue
+        if (st.st_mode & 0o022) != 0:
+            continue
+        return candidate
+    return None
+
+
+def check_bandwhich(
+    probe=False,
+    candidates=TRUSTED_BANDWHICH_PATHS,
+    stat_fn=os.lstat,
+    run_fn=subprocess.run,
+):
+    bandwhich_path = resolve_bandwhich_binary(candidates=candidates, stat_fn=stat_fn)
     if not bandwhich_path:
-        return False, "not_installed", "bandwhich is not installed. Please install it (e.g. sudo pacman -S bandwhich)."
+        return (
+            False,
+            "not_installed",
+            "bandwhich is not installed in a trusted root-owned system path (/usr/bin/bandwhich). Please install it (e.g. sudo pacman -S bandwhich).",
+        )
     if not probe:
         return True, "", ""
 
     try:
-        proc = subprocess.run(
+        proc = run_fn(
             [bandwhich_path, "--raw", "--no-resolve", "-p"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
-            timeout=0.6
+            timeout=0.6,
         )
-        if proc.returncode != 0 and "Insufficient permissions" in proc.stderr:
-            return False, "permission", f"Insufficient permissions. Run: sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' {bandwhich_path} (on multi-user systems, restrict with chmod 750)"
+        if proc.returncode != 0:
+            stderr_text = (proc.stderr or "").strip()
+            if "Insufficient permissions" in stderr_text:
+                return False, "permission", _permission_error_message(bandwhich_path)
+            detail = stderr_text[:512] if stderr_text else f"bandwhich exited with code {proc.returncode}"
+            return False, "error", detail
     except subprocess.TimeoutExpired:
         return True, "", ""
     except Exception as e:
@@ -485,319 +823,465 @@ def check_bandwhich(probe=False):
 
     return True, "", ""
 
-def run_daemon():
-    lock_fd = acquire_daemon_lock()
-    if lock_fd is None:
-        try:
-            with open(LOCK_FILE, "r") as f:
-                running_pid = f.read().strip()
-        except Exception:
-            running_pid = "unknown"
-        sys.stderr.write(f"Bandwidth collector daemon is already running (PID {running_pid}). Exiting.\n")
-        sys.exit(0)
 
-    # Terminate automatically if parent process (e.g. Quickshell) exits
+def _sleep_interruptible(seconds: float, is_stopped):
+    deadline = time.monotonic() + seconds
+    while not is_stopped():
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.2, remaining))
+
+
+def _spawn_bandwhich(bandwhich_bin: str, state_dir_fd: int, popen_fn=subprocess.Popen):
+    err_fd = os.open(
+        "bandwhich_err.log",
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=state_dir_fd,
+    )
+    err_f = None
     try:
-        libc = ctypes.CDLL("libc.so.6")
-        libc.prctl(1, signal.SIGTERM)  # PR_SET_PDEATHSIG = 1
-    except Exception:
-        pass
-
-    proc = None
-    def handle_exit(signum=None, frame=None):
-        nonlocal proc
-        if proc and proc.poll() is None:
+        st_err = os.fstat(err_fd)
+        if not stat.S_ISREG(st_err.st_mode):
+            raise OSError(errno.EINVAL, "bandwhich_err.log is not a regular file")
+        os.fchmod(err_fd, 0o600)
+        err_f = os.fdopen(err_fd, "w", encoding="utf-8")
+        err_fd = -1
+        return popen_fn(
+            [bandwhich_bin, "--raw", "--no-resolve", "--connections", "-u", "bin-bytes"],
+            stdout=subprocess.PIPE,
+            stderr=err_f,
+            preexec_fn=_set_pdeathsig,
+        )
+    finally:
+        if err_f is not None:
             try:
-                proc.terminate()
-                proc.wait(timeout=1)
-            except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1)
-                except Exception:
-                    pass
-        if lock_fd is not None:
-            try:
-                os.ftruncate(lock_fd, 0)
-                os.close(lock_fd)
+                err_f.close()
             except Exception:
                 pass
-        os._exit(0)
-
-    signal.signal(signal.SIGTERM, handle_exit)
-    signal.signal(signal.SIGINT, handle_exit)
-    atexit.register(handle_exit)
-
-    bandwhich_bin = shutil.which("bandwhich") or "/usr/bin/bandwhich"
-    ok, err_type, err_msg = check_bandwhich(probe=True)
-    if not ok:
-        state = load_state()
-        state["status"] = "error"
-        state["error_type"] = err_type
-        state["error"] = err_msg
-        save_state(state)
-        sys.stderr.write(f"{err_msg}\n")
-        while True:
-            time.sleep(5)
-            ok, err_type, err_msg = check_bandwhich(probe=True)
-            if ok:
-                break
-            state["error_type"] = err_type
-            state["error"] = err_msg
-            save_state(state)
-
-    state = load_state()
-    state["status"] = "ok"
-    if "error" in state:
-        del state["error"]
-    if "error_type" in state:
-        del state["error_type"]
-
-    err_log = STATE_DIR / "bandwhich_err.log"
-    while True:
-        refresh_local_hosts(force=True)
-        active_ifaces = set(get_active_interfaces())
-        restart_for_ifaces = False
-        try:
-            err_f = open(err_log, "w", encoding="utf-8")
-            proc = subprocess.Popen(
-                [bandwhich_bin, "--raw", "--no-resolve", "--connections", "-u", "bin-bytes"],
-                stdout=subprocess.PIPE,
-                stderr=err_f,
-                text=True,
-                bufsize=1
-            )
-        except Exception as e:
-            state["status"] = "error"
-            state["error_type"] = "error"
-            state["error"] = str(e)
-            save_state(state)
-            time.sleep(5)
-            continue
-
-        port_to_app = {}
-        tick_lines = []
-        prev_hw_rx, prev_hw_tx = get_hardware_bytes()
-        prev_hw_time = time.time()
-
-        for line in proc.stdout:
-            line_str = line.strip()
-            if line_str.startswith("Refreshing:"):
-                # End of a 1-second sample tick
-                curr_ifaces = set(get_active_interfaces())
-                if curr_ifaces - active_ifaces:
-                    # A network interface came up after bandwhich started (e.g. Wi-Fi
-                    # connected post-login); restart bandwhich so it captures on it.
-                    restart_for_ifaces = True
-                active_ifaces &= curr_ifaces
-                now = time.time()
-                curr_hw_rx, curr_hw_tx = get_hardware_bytes()
-                dt = max(0.1, now - prev_hw_time)
-                delta_hw_rx = max(0, curr_hw_rx - prev_hw_rx) if prev_hw_rx is not None else 0
-                delta_hw_tx = max(0, curr_hw_tx - prev_hw_tx) if prev_hw_tx is not None else 0
-                prev_hw_rx, prev_hw_tx, prev_hw_time = curr_hw_rx, curr_hw_tx, now
-
-                hw_down_bps = int(delta_hw_rx / dt)
-                hw_up_bps = int(delta_hw_tx / dt)
-
-                # Pass 1: map outgoing client ports to application names
-                for l in tick_lines:
-                    m = CONN_REGEX.match(l)
-                    if not m:
-                        continue
-                    iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
-                    if raw_app != "<UNKNOWN>" and raw_app.lower() not in PROXY_DAEMONS:
-                        port_to_app[lport] = (normalize_app_name(raw_app), now)
-
-                # Pass 2: attribute bandwidth
-                current_tick_rates = {}
-                for l in tick_lines:
-                    m = CONN_REGEX.match(l)
-                    if not m:
-                        continue
-                    iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
-                    raw_app_lower = raw_app.lower()
-
-                    # Proxied traffic via local transparent proxy:
-                    if raw_app_lower in PROXY_DAEMONS:
-                        if iface == "lo" and is_local_address(rhost) and rport in port_to_app:
-                            real_app = port_to_app[rport][0]
-                            # Proxy received data from client port -> client's upload!
-                            down_bytes = int(down_str)
-                            if down_bytes > 0:
-                                rates = current_tick_rates.setdefault(real_app, {"up": 0, "down": 0})
-                                rates["up"] += down_bytes
-                        continue
-
-                    if raw_app == "<UNKNOWN>":
-                        continue
-
-                    up_bytes = int(up_str)
-                    down_bytes = int(down_str)
-                    if up_bytes <= 0 and down_bytes <= 0:
-                        continue
-
-                    app_name = normalize_app_name(raw_app)
-                    if iface == "lo":
-                        # Skip local loopback IPC (e.g. localhost, 127.0.0.1)
-                        if not is_local_address(rhost):
-                            rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
-                            rates["up"] += up_bytes
-                            rates["down"] += down_bytes
-                    else:
-                        # Physical interface direct traffic
-                        if not is_local_address(rhost):
-                            rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
-                            rates["up"] += up_bytes
-                            rates["down"] += down_bytes
-
-                # Prune client port map entries older than 60s
-                for p in list(port_to_app.keys()):
-                    if now - port_to_app[p][1] > 60:
-                        del port_to_app[p]
-
-                tick_lines = []
-
-                current_today = get_today_str()
-                if state.get("date") != current_today:
-                    prev_date = state.get("date", current_today)
-                    prev_down = state.get("today_down", 0)
-                    prev_up = state.get("today_up", 0)
-                    history = state.get("history", {})
-                    if prev_down > 0 or prev_up > 0:
-                        history[prev_date] = {
-                            "down": prev_down,
-                            "up": prev_up,
-                            "total": prev_down + prev_up
-                        }
-
-                    sorted_dates = sorted(history.keys(), reverse=True)
-                    if len(sorted_dates) > 30:
-                        history = {d: history[d] for d in sorted_dates[:30]}
-
-                    state = {
-                        "date": current_today,
-                        "today_down": 0,
-                        "today_up": 0,
-                        "apps": {},
-                        "history": history,
-                        "status": "ok",
-                        "current_up_bps": 0,
-                        "current_down_bps": 0,
-                        "current_rates": {}
-                    }
-
-                app_up_bps = sum(r.get("up", 0) for r in current_tick_rates.values())
-                app_down_bps = sum(r.get("down", 0) for r in current_tick_rates.values())
-
-                # Accumulate physical hardware wire traffic and distribute proportionally.
-                # This aligns with /proc/net/dev and WiFi stats, while ensuring sum(apps) <= total.
-                if delta_hw_rx > 0 or delta_hw_tx > 0:
-                    state["today_down"] += delta_hw_rx
-                    state["today_up"] += delta_hw_tx
-
-                    if app_down_bps > 0 and delta_hw_rx > 0:
-                        for app_name, rates in current_tick_rates.items():
-                            d = rates.get("down", 0)
-                            if d > 0:
-                                app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
-                                app_record["down"] += int(round(delta_hw_rx * (d / app_down_bps)))
-
-                    if app_up_bps > 0 and delta_hw_tx > 0:
-                        for app_name, rates in current_tick_rates.items():
-                            u = rates.get("up", 0)
-                            if u > 0:
-                                app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
-                                app_record["up"] += int(round(delta_hw_tx * (u / app_up_bps)))
-                elif app_down_bps > 0 or app_up_bps > 0:
-                    cal_down = int(app_down_bps / 2.28)
-                    cal_up = int(app_up_bps / 2.28)
-                    state["today_down"] += cal_down
-                    state["today_up"] += cal_up
-                    for app_name, rates in current_tick_rates.items():
-                        app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
-                        app_record["down"] += int(rates.get("down", 0) / 2.28)
-                        app_record["up"] += int(rates.get("up", 0) / 2.28)
-
-                # Ensure total always bounds sum of apps
-                apps_down_sum = sum(a.get("down", 0) for a in state["apps"].values())
-                apps_up_sum = sum(a.get("up", 0) for a in state["apps"].values())
-                state["today_down"] = max(state.get("today_down", 0), apps_down_sum)
-                state["today_up"] = max(state.get("today_up", 0), apps_up_sum)
-
-                state["current_down_bps"] = max(hw_down_bps, app_down_bps)
-                state["current_up_bps"] = max(hw_up_bps, app_up_bps)
-
-                state["current_rates"] = current_tick_rates
-                state["last_tick_time"] = now
-
-                save_state(state)
-                if restart_for_ifaces:
-                    break
-                continue
-
-            tick_lines.append(line_str)
-
-        # Reap child process to prevent zombie/defunct processes
-        if proc:
+        elif err_fd >= 0:
             try:
-                proc.terminate()
+                os.close(err_fd)
+            except OSError:
+                pass
+
+
+def _read_err_log(state_dir_fd: int, max_bytes: int = MAX_ERR_LOG_BYTES) -> str:
+    fd = -1
+    try:
+        fd = os.open("bandwhich_err.log", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=state_dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return ""
+        with os.fdopen(fd, "r", encoding="utf-8", errors="replace") as f:
+            fd = -1
+            return f.read(max_bytes)
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise
+        return ""
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _reap_process(proc, wait_for_exit: bool = False):
+    if proc is None:
+        return
+    if wait_for_exit and proc.poll() is None:
+        try:
+            proc.wait(timeout=1)
+        except subprocess.TimeoutExpired:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=1)
+        except Exception:
+            try:
+                proc.kill()
                 proc.wait(timeout=1)
             except Exception:
-                try:
-                    proc.kill()
-                    proc.wait(timeout=1)
-                except Exception:
-                    pass
-
+                pass
+    else:
         try:
-            err_f.close()
+            proc.wait(timeout=1)
+        except Exception:
+            pass
+    if proc.stdout is not None:
+        try:
+            proc.stdout.close()
         except Exception:
             pass
 
-        stderr_output = ""
-        if err_log.exists():
-            try:
-                with open(err_log, "r", encoding="utf-8") as f:
-                    stderr_output = f.read()
-            except Exception:
-                pass
 
-        if "Insufficient permissions" in stderr_output:
+def run_daemon():
+    try:
+        init_state_dir(STATE_DIR, LEGACY_DIR)
+        state_dir_fd = ensure_state_dir_fd(STATE_DIR)
+    except OSError as e:
+        sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
+        sys.exit(1)
+
+    lock_fd = None
+    proc = None
+    stop_requested = False
+
+    def handle_signal(signum, frame):
+        nonlocal stop_requested
+        stop_requested = True
+
+    old_sigterm = signal.signal(signal.SIGTERM, handle_signal)
+    old_sigint = signal.signal(signal.SIGINT, handle_signal)
+
+    try:
+        try:
+            lock_fd = acquire_daemon_lock(dir_fd=state_dir_fd)
+        except OSError as e:
+            sys.stderr.write(f"Refusing insecure daemon lock in {STATE_DIR}: {e}\n")
+            sys.exit(1)
+
+        if lock_fd is None:
+            running_pid = _read_lock_pid(state_dir_fd)
+            sys.stderr.write(f"Bandwidth collector daemon is already running (PID {running_pid}). Exiting.\n")
+            sys.exit(0)
+
+        # Terminate automatically if parent process (e.g. Quickshell) exits
+        _set_pdeathsig()
+
+        state = None
+        while not stop_requested:
+            ok, err_type, err_msg = check_bandwhich(probe=True)
+            if ok:
+                break
+            if state is None:
+                state = load_state(dir_fd=state_dir_fd)
             state["status"] = "error"
-            state["error_type"] = "permission"
-            state["error"] = "Insufficient permissions. Run: sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /usr/bin/bandwhich (on multi-user systems, restrict with chmod 750)"
-            save_state(state)
+            state["error_type"] = err_type
+            state["error"] = err_msg
+            save_state(state, dir_fd=state_dir_fd)
+            sys.stderr.write(f"{err_msg}\n")
+            _sleep_interruptible(5.0, lambda: stop_requested)
 
-        time.sleep(0.1 if restart_for_ifaces else 2)
+        if stop_requested:
+            return
 
-def run_status():
-    ok, err_type, err_msg = check_bandwhich(probe=False)
-    state = load_state()
+        state = load_state(dir_fd=state_dir_fd)
+        state["status"] = "ok"
+        state.pop("error", None)
+        state.pop("error_type", None)
+        save_state(state, dir_fd=state_dir_fd)
 
-    status_val = state.get("status", "ok")
-    error_val = state.get("error", "")
-    error_type_val = state.get("error_type", "")
+        consecutive_unexpected_exits = 0
+        while not stop_requested:
+            bandwhich_bin = resolve_bandwhich_binary()
+            if bandwhich_bin is None:
+                ok, err_type, err_msg = check_bandwhich(probe=True)
+                state["status"] = "error"
+                state["error_type"] = err_type
+                state["error"] = err_msg
+                save_state(state, dir_fd=state_dir_fd)
+                _sleep_interruptible(5.0, lambda: stop_requested)
+                continue
+
+            refresh_local_hosts(force=True)
+            active_ifaces = set(get_active_interfaces())
+            restart_for_ifaces = False
+            saw_tick = False
+
+            try:
+                proc = _spawn_bandwhich(bandwhich_bin, state_dir_fd)
+            except Exception as e:
+                state["status"] = "error"
+                state["error_type"] = "error"
+                state["error"] = str(e)
+                save_state(state, dir_fd=state_dir_fd)
+                _sleep_interruptible(5.0, lambda: stop_requested)
+                continue
+
+            port_to_app = {}
+            tick_lines = []
+            prev_hw_rx, prev_hw_tx = get_hardware_bytes()
+            prev_hw_time = time.time()
+
+            stdout_fd = proc.stdout.fileno()
+            buf = b""
+            eof = False
+            while not stop_requested and not restart_for_ifaces and not eof:
+                try:
+                    readable, _, _ = select.select([stdout_fd], [], [], 0.5)
+                except InterruptedError:
+                    continue
+                if not readable:
+                    continue
+                try:
+                    chunk = os.read(stdout_fd, 8192)
+                except InterruptedError:
+                    continue
+                if not chunk:
+                    eof = True
+                    if not buf:
+                        break
+                    lines_bytes = [buf]
+                    buf = b""
+                else:
+                    buf += chunk
+                    lines_bytes = []
+                    while b"\n" in buf:
+                        raw_line, buf = buf.split(b"\n", 1)
+                        lines_bytes.append(raw_line)
+
+                for raw_line in lines_bytes:
+                    line_str = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line_str:
+                        continue
+                    if line_str.startswith("Refreshing:"):
+                        saw_tick = True
+                        consecutive_unexpected_exits = 0
+                        # End of a 1-second sample tick
+                        curr_ifaces = set(get_active_interfaces())
+                        if curr_ifaces - active_ifaces:
+                            # A network interface came up after bandwhich started (e.g. Wi-Fi
+                            # connected post-login); restart bandwhich so it captures on it.
+                            restart_for_ifaces = True
+                        active_ifaces &= curr_ifaces
+                        now = time.time()
+                        curr_hw_rx, curr_hw_tx = get_hardware_bytes()
+                        dt = max(0.1, now - prev_hw_time)
+                        delta_hw_rx = max(0, curr_hw_rx - prev_hw_rx) if prev_hw_rx is not None else 0
+                        delta_hw_tx = max(0, curr_hw_tx - prev_hw_tx) if prev_hw_tx is not None else 0
+                        prev_hw_rx, prev_hw_tx, prev_hw_time = curr_hw_rx, curr_hw_tx, now
+
+                        hw_down_bps = int(delta_hw_rx / dt)
+                        hw_up_bps = int(delta_hw_tx / dt)
+
+                        # Pass 1: map outgoing client ports to application names
+                        for l in tick_lines:
+                            m = CONN_REGEX.match(l)
+                            if not m:
+                                continue
+                            iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
+                            if raw_app != "<UNKNOWN>" and raw_app.lower() not in PROXY_DAEMONS:
+                                port_to_app[lport] = (normalize_app_name(raw_app), now)
+
+                        # Pass 2: attribute bandwidth
+                        current_tick_rates = {}
+                        for l in tick_lines:
+                            m = CONN_REGEX.match(l)
+                            if not m:
+                                continue
+                            iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
+                            raw_app_lower = raw_app.lower()
+
+                            # Proxied traffic via local transparent proxy:
+                            if raw_app_lower in PROXY_DAEMONS:
+                                if iface == "lo" and is_local_address(rhost) and rport in port_to_app:
+                                    real_app = port_to_app[rport][0]
+                                    # Proxy received data from client port -> client's upload!
+                                    down_bytes = int(down_str)
+                                    if down_bytes > 0:
+                                        rates = current_tick_rates.setdefault(real_app, {"up": 0, "down": 0})
+                                        rates["up"] += down_bytes
+                                continue
+
+                            if raw_app == "<UNKNOWN>":
+                                continue
+
+                            up_bytes = int(up_str)
+                            down_bytes = int(down_str)
+                            if up_bytes <= 0 and down_bytes <= 0:
+                                continue
+
+                            app_name = normalize_app_name(raw_app)
+                            if iface == "lo":
+                                # Skip local loopback IPC (e.g. localhost, 127.0.0.1)
+                                if not is_local_address(rhost):
+                                    rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
+                                    rates["up"] += up_bytes
+                                    rates["down"] += down_bytes
+                            else:
+                                # Physical interface direct traffic
+                                if not is_local_address(rhost):
+                                    rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
+                                    rates["up"] += up_bytes
+                                    rates["down"] += down_bytes
+
+                        # Prune client port map entries older than 60s
+                        for p in list(port_to_app.keys()):
+                            if now - port_to_app[p][1] > 60:
+                                del port_to_app[p]
+
+                        tick_lines = []
+
+                        current_today = get_today_str()
+                        if state.get("date") != current_today:
+                            prev_date = state.get("date", current_today)
+                            prev_down = state.get("today_down", 0)
+                            prev_up = state.get("today_up", 0)
+                            history = state.get("history", {})
+                            if prev_down > 0 or prev_up > 0:
+                                history[prev_date] = {
+                                    "down": prev_down,
+                                    "up": prev_up,
+                                    "total": prev_down + prev_up,
+                                }
+
+                            sorted_dates = sorted(history.keys(), reverse=True)
+                            if len(sorted_dates) > 30:
+                                history = {d: history[d] for d in sorted_dates[:30]}
+
+                            state = {
+                                "date": current_today,
+                                "today_down": 0,
+                                "today_up": 0,
+                                "apps": {},
+                                "history": history,
+                                "status": "ok",
+                                "current_up_bps": 0,
+                                "current_down_bps": 0,
+                                "current_rates": {},
+                            }
+
+                        app_up_bps = sum(r.get("up", 0) for r in current_tick_rates.values())
+                        app_down_bps = sum(r.get("down", 0) for r in current_tick_rates.values())
+
+                        # Accumulate physical hardware wire traffic and distribute proportionally.
+                        # This aligns with /proc/net/dev and WiFi stats, while ensuring sum(apps) <= total.
+                        if delta_hw_rx > 0 or delta_hw_tx > 0:
+                            state["today_down"] += delta_hw_rx
+                            state["today_up"] += delta_hw_tx
+
+                            if app_down_bps > 0 and delta_hw_rx > 0:
+                                for app_name, rates in current_tick_rates.items():
+                                    d = rates.get("down", 0)
+                                    if d > 0:
+                                        app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
+                                        app_record["down"] += int(round(delta_hw_rx * (d / app_down_bps)))
+
+                            if app_up_bps > 0 and delta_hw_tx > 0:
+                                for app_name, rates in current_tick_rates.items():
+                                    u = rates.get("up", 0)
+                                    if u > 0:
+                                        app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
+                                        app_record["up"] += int(round(delta_hw_tx * (u / app_up_bps)))
+                        elif app_down_bps > 0 or app_up_bps > 0:
+                            cal_down = int(app_down_bps / 2.28)
+                            cal_up = int(app_up_bps / 2.28)
+                            state["today_down"] += cal_down
+                            state["today_up"] += cal_up
+                            for app_name, rates in current_tick_rates.items():
+                                app_record = state["apps"].setdefault(app_name, {"down": 0, "up": 0})
+                                app_record["down"] += int(rates.get("down", 0) / 2.28)
+                                app_record["up"] += int(rates.get("up", 0) / 2.28)
+
+                        # Ensure total always bounds sum of apps
+                        apps_down_sum = sum(a.get("down", 0) for a in state["apps"].values())
+                        apps_up_sum = sum(a.get("up", 0) for a in state["apps"].values())
+                        state["today_down"] = max(state.get("today_down", 0), apps_down_sum)
+                        state["today_up"] = max(state.get("today_up", 0), apps_up_sum)
+
+                        state["current_down_bps"] = max(hw_down_bps, app_down_bps)
+                        state["current_up_bps"] = max(hw_up_bps, app_up_bps)
+
+                        state["current_rates"] = current_tick_rates
+                        state["last_tick_time"] = now
+                        state["status"] = "ok"
+                        state.pop("error", None)
+                        state.pop("error_type", None)
+
+                        save_state(state, dir_fd=state_dir_fd)
+                        if restart_for_ifaces or stop_requested:
+                            break
+                        continue
+
+                    tick_lines.append(line_str)
+
+            _reap_process(proc, wait_for_exit=(not stop_requested and not restart_for_ifaces))
+            rc = proc.returncode
+            proc = None
+
+            if stop_requested:
+                break
+
+            if not restart_for_ifaces:
+                stderr_output = _read_err_log(state_dir_fd)
+                if "Insufficient permissions" in stderr_output:
+                    consecutive_unexpected_exits += 1
+                    state["status"] = "error"
+                    state["error_type"] = "permission"
+                    state["error"] = _permission_error_message(bandwhich_bin)
+                    save_state(state, dir_fd=state_dir_fd)
+                else:
+                    consecutive_unexpected_exits += 1
+                    if (rc is not None and rc != 0) or not saw_tick or consecutive_unexpected_exits >= 2:
+                        detail = (
+                            stderr_output.strip()[:512]
+                            if stderr_output.strip()
+                            else f"bandwhich exited unexpectedly (code {rc})"
+                        )
+                        state["status"] = "error"
+                        state["error_type"] = "error"
+                        state["error"] = detail
+                        save_state(state, dir_fd=state_dir_fd)
+
+            _sleep_interruptible(0.1 if restart_for_ifaces else 2.0, lambda: stop_requested)
+    finally:
+        _reap_process(proc)
+        signal.signal(signal.SIGTERM, old_sigterm)
+        signal.signal(signal.SIGINT, old_sigint)
+        if lock_fd is not None:
+            try:
+                os.ftruncate(lock_fd, 0)
+            except OSError:
+                pass
+            try:
+                os.close(lock_fd)
+            except OSError:
+                pass
+        try:
+            os.close(state_dir_fd)
+        except OSError:
+            pass
+
+
+def build_status_payload(state, ok=True, err_type="", err_msg="", now=None):
+    try:
+        safe_state = sanitize_state(dict(state)) if isinstance(state, dict) else _build_default_state()
+    except ValueError:
+        safe_state = _build_default_state()
+
+    if now is None:
+        now = time.time()
+
+    status_val = safe_state.get("status", "ok")
+    error_val = safe_state.get("error", "")
+    error_type_val = safe_state.get("error_type", "")
     if not ok:
         status_val = "error"
         error_val = err_msg
         error_type_val = err_type
 
-    apps_raw = state.get("apps", {})
+    apps_raw = safe_state.get("apps", {})
     apps_down_sum = sum(a.get("down", 0) for a in apps_raw.values())
     apps_up_sum = sum(a.get("up", 0) for a in apps_raw.values())
 
-    today_down = max(state.get("today_down", 0), apps_down_sum)
-    today_up = max(state.get("today_up", 0), apps_up_sum)
-    today_date = state.get("date", get_today_str())
+    today_down = max(safe_state.get("today_down", 0), apps_down_sum)
+    today_up = max(safe_state.get("today_up", 0), apps_up_sum)
+    today_date = safe_state.get("date", get_today_str())
 
     # Check if current_rates is fresh (within last 3.5 seconds)
-    last_tick = state.get("last_tick_time", 0)
-    is_fresh = (time.time() - last_tick) <= 3.5
+    last_tick = safe_state.get("last_tick_time", 0)
+    is_fresh = (now - last_tick) <= 3.5
 
-    current_up_bps = state.get("current_up_bps", 0) if is_fresh else 0
-    current_down_bps = state.get("current_down_bps", 0) if is_fresh else 0
-    rates_dict = state.get("current_rates", {}) if is_fresh else {}
+    current_up_bps = safe_state.get("current_up_bps", 0) if is_fresh else 0
+    current_down_bps = safe_state.get("current_down_bps", 0) if is_fresh else 0
+    rates_dict = safe_state.get("current_rates", {}) if is_fresh else {}
 
     # Build active current apps list with speed in Bps
     current_apps = []
@@ -810,12 +1294,11 @@ def run_status():
                 "name": name,
                 "up_bps": u,
                 "down_bps": d,
-                "total_bps": tot
+                "total_bps": tot,
             })
     current_apps.sort(key=lambda x: x["total_bps"], reverse=True)
 
     # Build cumulative apps list (ranked by total = download + upload descending)
-    apps_raw = state.get("apps", {})
     all_apps = []
     for name, stats in apps_raw.items():
         d = stats.get("down", 0)
@@ -826,20 +1309,19 @@ def run_status():
                 "name": name,
                 "down": d,
                 "up": u,
-                "total": tot
+                "total": tot,
             })
     all_apps.sort(key=lambda x: x["total"], reverse=True)
 
     # Daily history
-    history = state.get("history", {})
-    days = []
-    days.append({
+    history = safe_state.get("history", {})
+    days = [{
         "date": today_date,
         "down": today_down,
         "up": today_up,
         "total": today_down + today_up,
-        "is_today": True
-    })
+        "is_today": True,
+    }]
     for d_str in sorted(history.keys(), reverse=True):
         if d_str == today_date:
             continue
@@ -851,10 +1333,10 @@ def run_status():
             "down": d_val,
             "up": u_val,
             "total": d_val + u_val,
-            "is_today": False
+            "is_today": False,
         })
 
-    result = {
+    return {
         "date": today_date,
         "today_down": today_down,
         "today_up": today_up,
@@ -867,8 +1349,31 @@ def run_status():
         "error_type": error_type_val,
         "overview_apps": all_apps[:20],
         "current_apps": current_apps,
-        "days": days[:14]
+        "days": days[:14],
     }
+
+
+def run_status():
+    try:
+        init_state_dir(STATE_DIR, LEGACY_DIR)
+        state_dir_fd = ensure_state_dir_fd(STATE_DIR)
+    except OSError as e:
+        sys.stderr.write(f"Refusing insecure state directory {STATE_DIR}: {e}\n")
+        sys.exit(1)
+
+    try:
+        ok, err_type, err_msg = check_bandwhich(probe=False)
+        state = load_state(dir_fd=state_dir_fd)
+    except OSError as e:
+        sys.stderr.write(f"Error reading state in {STATE_DIR}: {e}\n")
+        sys.exit(1)
+    finally:
+        try:
+            os.close(state_dir_fd)
+        except OSError:
+            pass
+
+    result = build_status_payload(state, ok=ok, err_type=err_type, err_msg=err_msg)
     print(json.dumps(result))
 
 def run_self_check():
@@ -1002,14 +1507,36 @@ def run_self_check():
         assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
         assert stat.S_IMODE(outside_nested.stat().st_mode) == 0o644
 
-        # Startup initialization rejects live and broken symlinked STATE_DIR
-        init_state_dir(linked_root, legacy_dir)
+        # Startup initialization fails closed on live and broken symlinked STATE_DIR or parent
+        for bad_state_path in (linked_root, tmp_path / "linked_parent_dir" / "state"):
+            if bad_state_path == linked_root:
+                target_check = linked_root
+            else:
+                (tmp_path / "linked_parent_dir").symlink_to(outside_dir)
+                target_check = bad_state_path
+            failed_init = False
+            try:
+                init_state_dir(target_check, legacy_dir)
+            except OSError as exc:
+                failed_init = exc.errno == errno.ELOOP
+            assert failed_init is True
+            failed_fd = False
+            try:
+                ensure_state_dir_fd(target_check)
+            except OSError as exc:
+                failed_fd = exc.errno == errno.ELOOP
+            assert failed_fd is True
         assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
         assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
 
         broken_state = tmp_path / "broken_state_root"
         broken_state.symlink_to(tmp_path / "nonexistent_target")
-        init_state_dir(broken_state, legacy_dir)
+        failed_broken = False
+        try:
+            init_state_dir(broken_state, legacy_dir)
+        except OSError as exc:
+            failed_broken = exc.errno == errno.ELOOP
+        assert failed_broken is True
         assert broken_state.is_symlink() and not broken_state.exists()
 
         # Real root containing symlinked subdir/file skips symlinks without altering targets
@@ -1043,7 +1570,12 @@ def run_self_check():
         migrate_legacy_state(linked_root, dest_from_linked_legacy)
         assert not os.path.lexists(dest_from_linked_legacy)
 
-        migrate_legacy_state(legacy_dir, linked_root)
+        failed_dest_symlink = False
+        try:
+            migrate_legacy_state(legacy_dir, linked_root)
+        except OSError as exc:
+            failed_dest_symlink = exc.errno == errno.ELOOP
+        assert failed_dest_symlink is True
         assert not (outside_dir / "stats.json").exists()
         assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
         assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
@@ -1062,6 +1594,223 @@ def run_self_check():
         assert not os.path.lexists(dest_filtered / "escape_file")
         assert stat.S_IMODE(outside_dir.stat().st_mode) == 0o755
         assert stat.S_IMODE(outside_file.stat().st_mode) == 0o644
+
+        # Staging migration race handling & leftover staging cleanup
+        race_parent = tmp_path / "race_parent"
+        race_parent.mkdir(mode=0o700)
+        race_dest = race_parent / "theju-bot.bandwidth"
+
+        def _simulate_winner(staging_dir, state_path):
+            state_path.mkdir(mode=0o700)
+            (state_path / "winner.txt").write_text("winner", encoding="utf-8")
+
+        migrate_legacy_state(legacy_dir, race_dest, _post_stage_hook=_simulate_winner)
+        assert (race_dest / "winner.txt").read_text(encoding="utf-8") == "winner"
+        assert not (race_dest / "stats.json").exists()
+        assert not [p for p in race_parent.iterdir() if ".migrate." in p.name]
+
+        fail_dest = race_parent / "fail_dest"
+
+        def _simulate_failure(staging_dir, state_path):
+            raise RuntimeError("boom")
+
+        failed_stage = False
+        try:
+            migrate_legacy_state(legacy_dir, fail_dest, _post_stage_hook=_simulate_failure)
+        except RuntimeError:
+            failed_stage = True
+        assert failed_stage is True
+        assert not os.path.lexists(fail_dest)
+        assert not [p for p in race_parent.iterdir() if ".migrate." in p.name]
+
+        # dir_fd runtime I/O, symlink rejection inside state dir, save_state atomicity, & corrupt quarantine
+        io_state_dir = tmp_path / "io_state" / "theju-bot.bandwidth"
+        dfd = ensure_state_dir_fd(io_state_dir)
+        try:
+            assert stat.S_IMODE(io_state_dir.stat().st_mode) == 0o700
+            sample_state = {
+                "date": get_today_str(),
+                "today_down": 1234,
+                "today_up": 567,
+                "apps": {
+                    "language_server": {"down": 100, "up": 50},
+                    "v2raya_core": {"down": 999, "up": 999},
+                    "<UNKNOWN>": {"down": 50, "up": 50},
+                    "curl": {"down": 300, "up": 100},
+                },
+                "history": {"2026-01-01": {"down": 10, "up": 20, "total": 30}},
+                "status": "ok",
+                "current_up_bps": 10,
+                "current_down_bps": 20,
+                "current_rates": {"curl": {"up": 10, "down": 20}},
+                "last_tick_time": time.time(),
+            }
+            save_state(sample_state, dir_fd=dfd)
+            assert stat.S_IMODE((io_state_dir / "stats.json").stat().st_mode) == 0o600
+            assert not [p for p in io_state_dir.iterdir() if p.name.startswith(".stats.json.tmp.")]
+            loaded = load_state(dir_fd=dfd)
+            assert loaded["today_down"] == 1234
+            assert "v2raya_core" not in loaded["apps"]
+            assert "<UNKNOWN>" not in loaded["apps"]
+            assert loaded["apps"]["antigravity"] == {"down": 100, "up": 50}
+            payload = build_status_payload(loaded)
+            assert payload["status"] == "ok" and payload["total"] == 1801
+
+            # Corrupt JSON and schema corruption are quarantined without losing evidence
+            for corrupt_payload in ('{"date": "2026-01-01", ', '[]', '{}', '{"date": "2026-01-01", "apps": "bad"}', '{"date": "2026-01-01", "today_down": true}'):
+                (io_state_dir / "stats.json").write_text(corrupt_payload, encoding="utf-8")
+                recovered = load_state(dir_fd=dfd)
+                assert recovered["today_down"] == 0 and recovered["apps"] == {}
+                assert not (io_state_dir / "stats.json").exists()
+            corrupt_files = sorted(p for p in io_state_dir.iterdir() if p.name.startswith("stats.json.corrupt."))
+            assert len(corrupt_files) == 5
+
+            # Malformed nested values passed directly to build_status_payload never crash
+            fallback_payload = build_status_payload({"date": "not-a-date", "apps": {"curl": "bad"}})
+            assert fallback_payload["today_down"] == 0
+
+            # Symlinked stats.json / daemon.lock / bandwhich_err.log fail closed
+            (io_state_dir / "stats.json").symlink_to(outside_file)
+            symlink_load_rejected = False
+            try:
+                load_state(dir_fd=dfd)
+            except OSError as exc:
+                symlink_load_rejected = exc.errno == errno.ELOOP
+            assert symlink_load_rejected is True
+
+            (io_state_dir / "bandwhich_err.log").symlink_to(outside_file)
+            symlink_err_rejected = False
+            try:
+                _read_err_log(dfd)
+            except OSError as exc:
+                symlink_err_rejected = exc.errno == errno.ELOOP
+            assert symlink_err_rejected is True
+            (io_state_dir / "bandwhich_err.log").unlink()
+
+            # Popen error cleanup: verify err_f FD is never leaked
+            fd_dir = Path("/proc/self/fd")
+            before_fds = len(list(fd_dir.iterdir()))
+
+            def _failing_popen(*args, **kwargs):
+                raise OSError(errno.ENOENT, "mock popen failure")
+
+            for _ in range(5):
+                try:
+                    _spawn_bandwhich("/usr/bin/bandwhich", dfd, popen_fn=_failing_popen)
+                except OSError:
+                    pass
+            after_fds = len(list(fd_dir.iterdir()))
+            assert after_fds == before_fds
+
+            # Capped err_log read
+            (io_state_dir / "bandwhich_err.log").write_text("A" * (MAX_ERR_LOG_BYTES + 1024), encoding="utf-8")
+            capped = _read_err_log(dfd)
+            assert len(capped) == MAX_ERR_LOG_BYTES
+
+            # acquire_daemon_lock closes lock_fd when flock fails
+            lock_fd1 = acquire_daemon_lock(dir_fd=dfd)
+            assert lock_fd1 is not None
+            before_lock_fds = len(list(fd_dir.iterdir()))
+            assert acquire_daemon_lock(dir_fd=dfd) is None
+            after_lock_fds = len(list(fd_dir.iterdir()))
+            assert after_lock_fds == before_lock_fds
+            os.close(lock_fd1)
+        finally:
+            os.close(dfd)
+
+        # Trusted binary validation & check_bandwhich error propagation
+        user_bin = tmp_path / "bandwhich"
+        user_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+        os.chmod(user_bin, 0o755)
+        assert resolve_bandwhich_binary(candidates=(str(user_bin),)) is None  # st_uid != 0
+
+        linked_bin = tmp_path / "linked_bandwhich"
+        linked_bin.symlink_to(user_bin)
+
+        def _mock_stat_factory(mode, uid=0):
+            return lambda _p: os.stat_result((mode, 1, 1, 1, uid, 0, 100, 0, 0, 0))
+
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0)) == "/trusted/bw"
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFREG | 0o750, uid=0)) == "/trusted/bw"
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFREG | 0o775, uid=0)) is None
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFREG | 0o757, uid=0)) is None
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFLNK | 0o777, uid=0)) is None
+        assert resolve_bandwhich_binary(candidates=("/trusted/bw",), stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=1000)) is None
+
+        class _ProcRes:
+            def __init__(self, returncode, stderr=""):
+                self.returncode = returncode
+                self.stderr = stderr
+
+        ok_perm, et_perm, em_perm = check_bandwhich(
+            probe=True,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0),
+            run_fn=lambda *a, **kw: _ProcRes(1, "Insufficient permissions"),
+        )
+        assert ok_perm is False and et_perm == "permission"
+        assert "groupadd -f bandwhich" in em_perm and "chown root:bandwhich /trusted/bw" in em_perm and "chmod 750 /trusted/bw" in em_perm
+
+        ok_err, et_err, em_err = check_bandwhich(
+            probe=True,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0),
+            run_fn=lambda *a, **kw: _ProcRes(2, "fatal crash"),
+        )
+        assert ok_err is False and et_err == "error" and "fatal crash" in em_err
+
+        ok_none, et_none, _ = check_bandwhich(probe=True, candidates=(str(user_bin),))
+        assert ok_none is False and et_none == "not_installed"
+
+        # Importing collector and running status with symlinked state dir must fail closed and never touch real HOME
+        isolated_home = tmp_path / "isolated_home"
+        isolated_home.mkdir()
+        iso_env = os.environ.copy()
+        iso_env["HOME"] = str(isolated_home)
+        import_res = subprocess.run(
+            [sys.executable, "-c", f"import sys; sys.path.insert(0, {str(Path(__file__).resolve().parent)!r}); import collector"],
+            env=iso_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert import_res.returncode == 0
+        assert not (isolated_home / ".local").exists()
+
+        symlinked_state_parent = isolated_home / ".local" / "state" / "omarchy"
+        symlinked_state_parent.parent.mkdir(parents=True)
+        symlinked_state_parent.symlink_to(outside_dir)
+        fail_status = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "status"],
+            env=iso_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert fail_status.returncode != 0
+        assert "Refusing insecure state directory" in fail_status.stderr
+        assert not (outside_dir / "theju-bot.bandwidth").exists()
+
+        fail_daemon = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), "daemon"],
+            env=iso_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        assert fail_daemon.returncode != 0
+        assert "Refusing insecure state directory" in fail_daemon.stderr
+        assert not (outside_dir / "theju-bot.bandwidth").exists()
+
+        # _reap_process(wait_for_exit=True) preserves child's real non-zero exit code after EOF
+        short_proc = subprocess.Popen(
+            [sys.executable, "-c", "import sys, time; sys.stdout.close(); time.sleep(0.05); sys.exit(7)"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+        assert short_proc.stdout.read() == b""
+        _reap_process(short_proc, wait_for_exit=True)
+        assert short_proc.returncode == 7
 
     print("All collector self-checks passed successfully.")
 

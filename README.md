@@ -20,7 +20,7 @@ Daily internet bandwidth monitor plugin for Omarchy / Quickshell. Shows live dai
   - **Subtle Daily Total**: Clean, theme-accented total data transferred readout.
   - **Overview Tab**: Full process breakdown ranked strictly by total bandwidth consumption (Upload + Download, highest consumer first).
   - **Live Activity Tab**: Real-time throughput per process with separate Upload and Download speed columns (ranked by active speed).
-  - **Usage History Tab**: Daily bandwidth records archived for the past 30 days.
+  - **Usage History Tab**: Displays the most recent 14 days of daily bandwidth records in the popup panel (with a 30-day rolling archive retained in state).
 
 - **VPN & Proxy Transparent**:
   - Monitors raw socket packets directly via Linux capabilities.
@@ -73,20 +73,47 @@ sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' $(
 
 ## Installation
 
-Install using the Omarchy plugin CLI:
+Install using the Omarchy plugin CLI (which installs into `~/.config/omarchy/plugins/theju-bot.bandwidth`):
 
 ```bash
-omarchy plugin install https://github.com/theju-bot/bandwidth.git
+omarchy plugin add https://github.com/theju-bot/bandwidth.git --enable
 ```
 
-Once installed, add `theju-bot.bandwidth` to your bar configuration in `~/.config/omarchy/bar.json` (or via the Omarchy Settings panel):
+Or add and enable separately:
+
+```bash
+omarchy plugin add https://github.com/theju-bot/bandwidth.git
+omarchy plugin enable theju-bot.bandwidth right
+```
+
+To configure the bar placement manually in `~/.config/omarchy/shell.json`, add `theju-bot.bandwidth` under `bar.layout`:
 
 ```json
 {
-  "right": [
-    "theju-bot.bandwidth"
-  ]
+  "bar": {
+    "layout": {
+      "right": [
+        {
+          "id": "theju-bot.bandwidth"
+        }
+      ]
+    }
+  }
 }
+```
+
+### Installed Plugin Layout
+
+When installed, the plugin lives at `~/.config/omarchy/plugins/theju-bot.bandwidth/`:
+
+```text
+~/.config/omarchy/plugins/theju-bot.bandwidth/
+├── manifest.json
+├── BarWidget.qml
+├── Panel.qml
+├── Model.js
+└── bin/
+    └── collector.py
 ```
 
 Reload Quickshell / Omarchy to start the widget.
@@ -95,9 +122,10 @@ Reload Quickshell / Omarchy to start the widget.
 
 ## Data & Storage
 
-Usage statistics and state are stored in the standard XDG state directory:
-- `~/.local/state/omarchy/theju-bot.bandwidth/stats.json`: Daily totals and process byte counters.
-- `~/.local/state/omarchy/theju-bot.bandwidth/config.json`: Configuration settings.
+Usage statistics and runtime files are stored in the standard XDG state directory (`0700` directory, `0600` files):
+- `~/.local/state/omarchy/theju-bot.bandwidth/stats.json`: Daily totals, 30-day rolling archive, and per-process byte counters.
+- `~/.local/state/omarchy/theju-bot.bandwidth/daemon.lock`: Single-instance daemon lock file.
+- `~/.local/state/omarchy/theju-bot.bandwidth/bandwhich_err.log`: Recent `bandwhich` stderr diagnostics.
 
 ---
 

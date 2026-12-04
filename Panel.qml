@@ -1,6 +1,6 @@
+pragma ComponentBehavior: Bound
 import QtQuick
 import QtQuick.Controls
-import Quickshell
 import Quickshell.Io
 import qs.Commons
 import qs.Commons as Commons
@@ -10,30 +10,27 @@ import "Model.js" as Model
 Panel {
   id: root
   moduleName: "theju-bot.bandwidth"
+  ipcTarget: "theju-bot.bandwidth"
   manageIpc: false
 
   property var anchorItem: null
   property var hostWidget: null
+  readonly property var barIdentity: root.hostWidget || root
 
-  readonly property string pluginDir: {
-    var s = String(Qt.resolvedUrl(".")).replace(/^file:\/\//, "").replace(/\/$/, "");
-    try { return decodeURIComponent(s); } catch (e) { return s; }
-  }
+  // Live state (sourced from hostWidget)
+  readonly property double todayDown: root.hostWidget ? root.hostWidget.todayDown : 0
+  readonly property double todayUp: root.hostWidget ? root.hostWidget.todayUp : 0
+  readonly property double todayTotal: root.hostWidget ? root.hostWidget.todayTotal : 0
+  readonly property double currentDownBps: root.hostWidget ? root.hostWidget.currentDownBps : 0
+  readonly property double currentUpBps: root.hostWidget ? root.hostWidget.currentUpBps : 0
+  readonly property double currentTotalBps: root.hostWidget ? root.hostWidget.currentTotalBps : 0
 
-  // Live state
-  property double todayDown: 0
-  property double todayUp: 0
-  property double todayTotal: 0
-  property double currentDownBps: 0
-  property double currentUpBps: 0
-  property double currentTotalBps: 0
-
-  property string status: "ok"
-  property string errorMessage: ""
-  property string errorType: ""
-  property var overviewApps: []
-  property var currentApps: []
-  property var daysHistory: []
+  readonly property string status: root.hostWidget ? root.hostWidget.status : "ok"
+  readonly property string errorMessage: root.hostWidget ? root.hostWidget.errorMessage : ""
+  readonly property string errorType: root.hostWidget ? root.hostWidget.errorType : ""
+  readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
+  readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
+  readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
 
   // Active tab: 0 = Overview, 1 = Live Activity, 2 = Usage History
   property int currentTab: 0
@@ -53,19 +50,21 @@ Panel {
     watchChanges: true
     printErrors: false
     onLoaded: root.parseThemeColors(text())
+    onLoadFailed: root.themePalette = ({})
     onFileChanged: reload()
   }
 
   Connections {
     target: Commons.Color
     function onAccentChanged() { themeColorsFile.reload() }
+    function onShellValuesChanged() { themeColorsFile.reload() }
   }
 
   function parseThemeColors(raw) {
-    var lines = String(raw || "").split("\n");
-    var pal = {};
-    for (var i = 0; i < lines.length; i++) {
-      var match = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})/);
+    const lines = String(raw || "").split("\n");
+    const pal = {};
+    for (let i = 0; i < lines.length; i++) {
+      const match = lines[i].match(/^\s*([A-Za-z0-9_-]+)\s*=\s*["']?(#[0-9A-Fa-f]{6})/);
       if (match) {
         pal[match[1]] = match[2];
       }
@@ -99,72 +98,38 @@ Panel {
   }
 
   function refresh() {
-    if (!daemonProc.running) daemonProc.running = true;
-    if (!statusProc.running) statusProc.running = true;
-  }
-
-  onOpenedChanged: {
-    if (opened) root.refresh();
-  }
-
-  // Background daemon
-  Process {
-    id: daemonProc
-    running: true
-    command: ["python3", root.pluginDir + "/bin/collector.py", "daemon"]
-  }
-
-  // Poller (refresh every 1.5 seconds for live speeds)
-  Process {
-    id: statusProc
-    running: false
-    command: ["python3", root.pluginDir + "/bin/collector.py", "status"]
-    stdout: StdioCollector {
-      waitForEnd: true
-      onStreamFinished: {
-        var out = String(this.text).trim();
-        if (!out) return;
-        try {
-          var d = JSON.parse(out);
-          root.todayDown = Number(d.today_down) || 0;
-          root.todayUp = Number(d.today_up) || 0;
-          root.todayTotal = Number(d.total) || (root.todayDown + root.todayUp);
-          root.currentDownBps = Number(d.current_down_bps) || 0;
-          root.currentUpBps = Number(d.current_up_bps) || 0;
-          root.currentTotalBps = Number(d.current_total_bps) || (root.currentDownBps + root.currentUpBps);
-          root.status = d.status || "ok";
-          root.errorMessage = d.error || "";
-          root.errorType = d.error_type || (root.errorMessage.indexOf("not installed") !== -1 ? "not_installed" : "permission");
-          root.overviewApps = d.overview_apps || [];
-          root.currentApps = d.current_apps || [];
-          root.daysHistory = d.days || [];
-        } catch (e) {}
-      }
+    if (root.hostWidget && typeof root.hostWidget.requestRefresh === "function") {
+      root.hostWidget.requestRefresh();
     }
   }
 
-  Timer {
-    interval: 1500
-    repeat: true
-    running: true
-    triggeredOnStart: true
-    onTriggered: root.refresh()
+  function switchPanel(direction) {
+    if (root.bar && typeof root.bar.switchPanelFrom === "function") {
+      return root.bar.switchPanelFrom(root.barIdentity, direction);
+    }
+    return false;
+  }
+
+  onOpenedChanged: {
+    if (root.opened) root.refresh();
   }
 
   KeyboardPanel {
     id: panel
     anchorItem: root.anchorItem
-    owner: root
+    owner: root.barIdentity
     bar: root.bar
     open: root.opened
-    focusTarget: keyCatcher
+    focusTarget: panel.loadedContent
     contentWidth: panel.fittedContentWidth(Style.space(410))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(520))
+    contentHeight: panel.fittedContentHeight(panel.loadedContentHeight, Style.space(520))
 
-    PanelKeyCatcher {
+    content: PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
+      implicitHeight: column.implicitHeight
       onCloseRequested: root.close()
+      onTabRequested: function(direction) { root.switchPanel(direction) }
 
       Flickable {
         id: flick
@@ -199,8 +164,9 @@ Panel {
               spacing: Style.space(10)
 
               Text {
+                textFormat: Text.PlainText
                 text: "󱘖"
-                font.family: "Symbols Nerd Font"
+                font.family: root.fontFamily
                 font.pixelSize: Style.space(26)
                 color: root.themeAccent
                 anchors.verticalCenter: parent.verticalCenter
@@ -408,7 +374,9 @@ Panel {
                   textFormat: Text.PlainText
                   text: root.errorType === "not_installed"
                     ? "bandwhich is not installed"
-                    : "Packet capture permission needed"
+                    : (root.errorType === "permission"
+                        ? "Packet capture permission needed"
+                        : "Bandwidth collector error")
                   color: Commons.Color.urgent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -422,13 +390,16 @@ Panel {
                 wrapMode: Text.Wrap
                 text: root.errorType === "not_installed"
                   ? "Install bandwhich using your package manager to enable tracking:"
-                  : "bandwhich needs network packet inspection capabilities. Run in terminal:"
+                  : (root.errorType === "permission"
+                      ? "bandwhich needs network packet inspection capabilities. Run in terminal:"
+                      : (root.errorMessage || "An unexpected error occurred while collecting bandwidth data."))
                 color: root.fg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
               }
 
               Rectangle {
+                visible: root.errorType === "not_installed" || root.errorType === "permission"
                 width: parent.width
                 implicitHeight: cmdText.implicitHeight + Style.space(12)
                 color: Qt.rgba(0, 0, 0, 0.4)
@@ -453,8 +424,8 @@ Panel {
                 textFormat: Text.PlainText
                 width: parent.width
                 wrapMode: Text.Wrap
-                visible: root.errorType !== "not_installed"
-                text: "Multi-user note: To prevent other local accounts from inspecting traffic, restrict binary execution with: sudo chmod 750 $(which bandwhich)"
+                visible: root.errorType === "permission"
+                text: "Multi-user note: On shared machines, restrict execution to a dedicated group: sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich $(which bandwhich) && sudo chmod 750 $(which bandwhich)"
                 color: root.dimFg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -649,6 +620,7 @@ Panel {
               model: root.overviewApps
 
               delegate: BorderSurface {
+                id: ovDelegate
                 required property var modelData
                 width: column.width
                 implicitHeight: Style.space(34)
@@ -671,7 +643,7 @@ Panel {
                     anchors.right: ovUpCol.left
                     anchors.rightMargin: Style.space(12)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: modelData.name
+                    text: ovDelegate.modelData.name
                     color: root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -692,7 +664,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatBytes(modelData.up)
+                      text: "↑ " + Model.formatBytes(ovDelegate.modelData.up)
                       color: root.upAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -711,7 +683,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatBytes(modelData.down)
+                      text: "↓ " + Model.formatBytes(ovDelegate.modelData.down)
                       color: root.downAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -790,6 +762,7 @@ Panel {
               model: root.currentApps
 
               delegate: BorderSurface {
+                id: liveDelegate
                 required property var modelData
                 width: column.width
                 implicitHeight: Style.space(34)
@@ -812,7 +785,7 @@ Panel {
                     anchors.right: liveUpCol.left
                     anchors.rightMargin: Style.space(12)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: modelData.name
+                    text: liveDelegate.modelData.name
                     color: root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
@@ -833,7 +806,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatSpeed(modelData.up_bps)
+                      text: "↑ " + Model.formatSpeed(liveDelegate.modelData.up_bps)
                       color: root.upAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -852,7 +825,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatSpeed(modelData.down_bps)
+                      text: "↓ " + Model.formatSpeed(liveDelegate.modelData.down_bps)
                       color: root.downAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -931,6 +904,7 @@ Panel {
               model: root.daysHistory
 
               delegate: BorderSurface {
+                id: histDelegate
                 required property var modelData
                 width: column.width
                 implicitHeight: Style.space(34)
@@ -953,11 +927,11 @@ Panel {
                     anchors.right: histUpCol.left
                     anchors.rightMargin: Style.space(12)
                     anchors.verticalCenter: parent.verticalCenter
-                    text: Model.formatDate(modelData.date, modelData.is_today)
+                    text: Model.formatDate(histDelegate.modelData.date, histDelegate.modelData.is_today)
                     color: root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.body
-                    font.bold: modelData.is_today
+                    font.bold: histDelegate.modelData.is_today === true
                     elide: Text.ElideRight
                   }
 
@@ -974,7 +948,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↑ " + Model.formatBytes(modelData.up)
+                      text: "↑ " + Model.formatBytes(histDelegate.modelData.up)
                       color: root.upAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
@@ -993,7 +967,7 @@ Panel {
                       textFormat: Text.PlainText
                       anchors.right: parent.right
                       anchors.verticalCenter: parent.verticalCenter
-                      text: "↓ " + Model.formatBytes(modelData.down)
+                      text: "↓ " + Model.formatBytes(histDelegate.modelData.down)
                       color: root.downAccent
                       font.family: root.fontFamily
                       font.pixelSize: Style.font.body
