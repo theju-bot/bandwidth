@@ -1478,10 +1478,11 @@ def _read_lock_pid(dir_fd: int) -> str:
 
 def _permission_error_message(bandwhich_path: str) -> str:
     return (
-        f"Insufficient permissions. Run: sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
-        f"{bandwhich_path} (on multi-user systems, also run: sudo groupadd -f bandwhich && "
-        f"sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich {bandwhich_path} && "
-        f"sudo chmod 750 {bandwhich_path})"
+        f"Insufficient permissions for {bandwhich_path}. Run: "
+        f"sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
+        f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path} && "
+        f"sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' {bandwhich_path} "
+        "(then log out and back in for group membership to take effect)."
     )
 
 
@@ -1977,7 +1978,7 @@ def run_daemon():
             pass
 
 
-def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", now=None):
+def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", binary_path="", now=None):
     try:
         safe_state = sanitize_state(dict(state)) if isinstance(state, dict) else _build_default_state()
     except ValueError:
@@ -2075,6 +2076,7 @@ def build_status_payload(state, ok=True, err_type="", err_msg="", warning="", no
         "error": error_val,
         "error_type": error_type_val,
         "warning": warning or "",
+        "binary_path": binary_path or "",
         "overview_apps": all_apps[:20],
         "current_apps": current_apps,
         "days": days[:14],
@@ -2092,6 +2094,7 @@ def run_status():
         sys.stderr.write(f"Warning: {recovery_warning}\n")
 
     try:
+        bandwhich_path = resolve_bandwhich_binary() or ""
         ok, err_type, err_msg = check_bandwhich(probe=False)
         state = load_state(dir_fd=state_dir_fd)
     except OSError as e:
@@ -2109,6 +2112,7 @@ def run_status():
         err_type=err_type,
         err_msg=err_msg,
         warning=recovery_warning or "",
+        binary_path=bandwhich_path,
     )
     print(json.dumps(result))
 
@@ -3153,7 +3157,13 @@ def run_self_check():
             run_fn=lambda *a, **kw: _ProcRes(1, "Insufficient permissions"),
         )
         assert ok_perm is False and et_perm == "permission"
-        assert "groupadd -f bandwhich" in em_perm and "chown root:bandwhich /trusted/bw" in em_perm and "chmod 750 /trusted/bw" in em_perm
+        assert "which bandwhich" not in em_perm
+        assert "groupadd -f bandwhich" in em_perm
+        assert "chown root:bandwhich /trusted/bw" in em_perm
+        assert "chmod 750 /trusted/bw" in em_perm
+        assert "setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /trusted/bw" in em_perm
+        assert em_perm.index("chmod 750 /trusted/bw") < em_perm.index("setcap ")
+        assert build_status_payload({}, binary_path="/usr/bin/bandwhich")["binary_path"] == "/usr/bin/bandwhich"
 
         ok_err, et_err, em_err = check_bandwhich(
             probe=True,

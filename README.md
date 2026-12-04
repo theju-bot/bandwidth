@@ -49,25 +49,22 @@ On Arch Linux / Omarchy:
 ```bash
 sudo pacman -S bandwhich
 ```
-*(or via cargo: `cargo install bandwhich`)*
 
-### 2. Grant Network Capture Capabilities
+> The collector only executes `bandwhich` from a trusted, root-owned, non-writable system package path (`/usr/bin/bandwhich`, `/usr/local/bin/bandwhich`, or `/bin/bandwhich`). User-owned Cargo installs (such as `~/.cargo/bin/bandwhich`) are intentionally rejected and should not be granted capture capabilities.
 
-`bandwhich` requires packet capture permissions to inspect socket traffic without running as root:
+### 2. Grant Restricted Network Capture Capabilities
+
+`bandwhich` requires packet capture permissions to inspect socket traffic without running as root, and allows anyone who can execute it to observe host network traffic. Restrict execution of the validated system binary (`/usr/bin/bandwhich`) to a dedicated `bandwhich` group containing only the intended users before granting capabilities (per [upstream bandwhich install notes](https://github.com/imsnif/bandwhich#linux)):
 
 ```bash
-sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' $(which bandwhich)
+sudo groupadd -f bandwhich
+sudo usermod -aG bandwhich $USER
+sudo chown root:bandwhich /usr/bin/bandwhich
+sudo chmod 750 /usr/bin/bandwhich
+sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /usr/bin/bandwhich
 ```
 
-> **Security Note on Multi-User Systems**:
-> Granting file capabilities to the binary allows any user account permitted to execute `bandwhich` to inspect network packets and observe socket connections across the host.
-> On shared or multi-user machines, restrict execution to a dedicated trusted group (per [upstream bandwhich install notes](https://github.com/imsnif/bandwhich#linux)):
-> ```bash
-> sudo groupadd -f bandwhich
-> sudo usermod -aG bandwhich $USER
-> sudo chown root:bandwhich $(which bandwhich)
-> sudo chmod 750 $(which bandwhich)
-> ```
+Log out and back in (or restart your session) so the new `bandwhich` group membership takes effect. *(If your distribution installs `bandwhich` at `/usr/local/bin/bandwhich`, substitute that exact validated path instead of `/usr/bin/bandwhich`.)*
 
 ---
 

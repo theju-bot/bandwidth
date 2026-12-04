@@ -29,6 +29,7 @@ Panel {
   readonly property string errorMessage: root.hostWidget ? root.hostWidget.errorMessage : ""
   readonly property string errorType: root.hostWidget ? root.hostWidget.errorType : ""
   readonly property string warningMessage: root.hostWidget ? root.hostWidget.warningMessage : ""
+  readonly property string binaryPath: (root.hostWidget && root.hostWidget.binaryPath) ? root.hostWidget.binaryPath : "/usr/bin/bandwhich"
   readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
   readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
   readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
@@ -557,9 +558,9 @@ Panel {
                 width: parent.width
                 wrapMode: Text.Wrap
                 text: root.errorType === "not_installed"
-                  ? "Install bandwhich using your package manager to enable tracking:"
+                  ? "Install the system bandwhich package into a root-owned path (/usr/bin/bandwhich; user-owned Cargo installs in ~/.cargo/bin are not supported):"
                   : (root.errorType === "permission"
-                      ? "bandwhich needs network packet inspection capabilities. Run in terminal:"
+                      ? ("Restrict execution of " + root.binaryPath + " to the bandwhich group and grant packet capture capabilities:")
                       : (root.errorMessage || "An unexpected error occurred while collecting bandwidth data."))
                 color: root.fg
                 font.family: root.fontFamily
@@ -586,7 +587,10 @@ Panel {
                   color: root.themePalette.green || root.themeAccent
                   text: root.errorType === "not_installed"
                     ? "sudo pacman -S bandwhich"
-                    : "sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' $(which bandwhich)"
+                    : ("sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
+                       + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
+                       + " && sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
+                       + root.binaryPath)
                 }
               }
 
@@ -595,7 +599,7 @@ Panel {
                 width: parent.width
                 wrapMode: Text.Wrap
                 visible: root.errorType === "permission"
-                text: "Multi-user note: On shared machines, restrict execution to a dedicated group: sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich $(which bandwhich) && sudo chmod 750 $(which bandwhich)"
+                text: "Granting capabilities is limited to members of the bandwhich group on " + root.binaryPath + ". Log out and back in after adding $USER so group membership takes effect."
                 color: root.dimFg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption

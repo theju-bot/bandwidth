@@ -37,6 +37,7 @@ Ui.BarWidget {
   property string errorMessage: ""
   property string errorType: ""
   property string warningMessage: ""
+  property string binaryPath: ""
   property var overviewApps: []
   property var currentApps: []
   property var daysHistory: []
@@ -131,6 +132,7 @@ Ui.BarWidget {
     root.status = d.status || "ok"
     root.errorMessage = d.error || ""
     root.warningMessage = d.warning || ""
+    root.binaryPath = d.binary_path || ""
     if (root.status === "error") {
       root.errorType = d.error_type || (root.errorMessage.indexOf("not installed") !== -1 ? "not_installed" : "error")
     } else {
