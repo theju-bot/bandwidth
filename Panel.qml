@@ -31,6 +31,18 @@ Panel {
   readonly property string warningMessage: root.hostWidget ? root.hostWidget.warningMessage : ""
   readonly property string binaryPath: (root.hostWidget && root.hostWidget.binaryPath) ? root.hostWidget.binaryPath : "/usr/bin/bandwhich"
   readonly property bool broadCapabilityGrant: root.hostWidget ? Boolean(root.hostWidget.broadCapabilityGrant) : false
+  readonly property string restrictGrantCommand: "(sudo setfacl -b " + root.binaryPath
+    + " 2>/dev/null || true) && sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
+    + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
+    + " && sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
+    + root.binaryPath
+  readonly property string displayWarningText: {
+    const raw = root.warningMessage
+      ? root.warningMessage
+      : (root.binaryPath + " retains broad capture permissions beyond root and the bandwhich group. Restrict execution and restore capabilities:");
+    if (!root.broadCapabilityGrant) return raw;
+    return raw.split(root.restrictGrantCommand).join("").replace(/\s+$/, "");
+  }
   readonly property var overviewApps: root.hostWidget ? root.hostWidget.overviewApps : []
   readonly property var currentApps: root.hostWidget ? root.hostWidget.currentApps : []
   readonly property var daysHistory: root.hostWidget ? root.hostWidget.daysHistory : []
@@ -127,6 +139,149 @@ Panel {
 
   onOpenedChanged: {
     if (root.opened) root.refresh();
+  }
+
+  property string _clipboardQueue: ""
+  property bool _clipboardQueued: false
+  Process {
+    id: clipboardWriter
+    // Redirect stdout/stderr to /dev/null so wl-copy's forked clipboard daemon does not hold Process pipes open.
+    command: ["/usr/bin/bash", "-c", "exec /usr/bin/wl-copy >/dev/null 2>&1"]
+    stdinEnabled: true
+    property string text: ""
+    onStarted: {
+      clipboardWriter.write(clipboardWriter.text);
+      clipboardWriter.text = "";
+      clipboardWriter.stdinEnabled = false;
+    }
+    onExited: {
+      clipboardWriter.stdinEnabled = true;
+      if (root._clipboardQueued) {
+        root._clipboardQueued = false;
+        const next = root._clipboardQueue;
+        root._clipboardQueue = "";
+        root.copyToClipboard(next);
+      }
+    }
+  }
+
+  function copyToClipboard(text) {
+    const value = String(text || "").slice(0, 65536);
+    if (!value) return false;
+    if (clipboardWriter.running) {
+      root._clipboardQueue = value;
+      root._clipboardQueued = true;
+      return true;
+    }
+    clipboardWriter.text = value;
+    clipboardWriter.stdinEnabled = true;
+    clipboardWriter.running = true;
+    return true;
+  }
+
+  component CopyButton: Rectangle {
+    id: copyBtnRoot
+    required property TextEdit copySource
+    required property color fgColor
+    required property color copiedColor
+    required property string fontFamily
+    property var copyFn: null
+    property bool copied: false
+
+    function triggerCopy() {
+      const value = String(copySource.text || "");
+      let ok = false;
+      if (typeof copyFn === "function") {
+        ok = copyFn(value);
+      }
+      if (!ok) {
+        copySource.selectAll();
+        copySource.copy();
+        copySource.deselect();
+      }
+      copied = true;
+      copyResetTimer.restart();
+    }
+
+    activeFocusOnTab: true
+    width: copyLabel.implicitWidth + Style.space(10)
+    height: Math.max(24, copyLabel.implicitHeight + Style.space(4))
+    radius: Style.cornerRadius
+    color: copyMouse.containsMouse ? Util.alpha(fgColor, 0.14) : Util.alpha(fgColor, 0.08)
+    border.width: 1
+    border.color: activeFocus ? copiedColor : Util.alpha(fgColor, 0.16)
+
+    Keys.onReturnPressed: triggerCopy()
+    Keys.onSpacePressed: triggerCopy()
+
+    Timer {
+      id: copyResetTimer
+      interval: 1500
+      onTriggered: copyBtnRoot.copied = false
+    }
+
+    Text {
+      id: copyLabel
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: copyBtnRoot.copied ? "Copied" : "Copy"
+      color: copyBtnRoot.copied ? copyBtnRoot.copiedColor : copyBtnRoot.fgColor
+      font.family: copyBtnRoot.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    MouseArea {
+      id: copyMouse
+      anchors.fill: parent
+      hoverEnabled: true
+      cursorShape: Qt.PointingHandCursor
+      onClicked: copyBtnRoot.triggerCopy()
+    }
+  }
+
+  component CopyableCommandBox: Rectangle {
+    id: cmdBoxRoot
+    required property string commandText
+    required property color textColor
+    required property color fgColor
+    required property color bgColor
+    required property string fontFamily
+    property var copyFn: null
+
+    implicitHeight: cmdRow.implicitHeight + Style.space(10)
+    color: bgColor
+    border.width: 1
+    border.color: Util.alpha(fgColor, 0.12)
+    radius: Style.cornerRadius
+
+    Row {
+      id: cmdRow
+      anchors.fill: parent
+      anchors.margins: Style.space(5)
+      spacing: Style.space(6)
+
+      TextEdit {
+        id: cmdEdit
+        textFormat: TextEdit.PlainText
+        readOnly: true
+        selectByMouse: true
+        width: Math.max(80, cmdRow.width - cmdCopyBtn.width - cmdRow.spacing)
+        wrapMode: TextEdit.WrapAnywhere
+        font.family: cmdBoxRoot.fontFamily
+        font.pixelSize: Style.font.caption
+        color: cmdBoxRoot.textColor
+        text: cmdBoxRoot.commandText
+      }
+
+      CopyButton {
+        id: cmdCopyBtn
+        copySource: cmdEdit
+        fgColor: cmdBoxRoot.fgColor
+        copiedColor: cmdBoxRoot.textColor
+        fontFamily: cmdBoxRoot.fontFamily
+        copyFn: cmdBoxRoot.copyFn
+      }
+    }
   }
 
   component SparklineCanvas: Canvas {
@@ -546,7 +701,9 @@ Panel {
                     ? "bandwhich is not installed"
                     : (root.errorType === "permission"
                         ? "Packet capture permission needed"
-                        : "Bandwidth collector error")
+                        : (root.errorType === "group_reload"
+                            ? "Reboot needed to apply bandwhich group"
+                            : "Bandwidth collector error"))
                   color: Commons.Color.urgent
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.body
@@ -568,31 +725,17 @@ Panel {
                 font.pixelSize: Style.font.caption
               }
 
-              Rectangle {
+              CopyableCommandBox {
                 visible: root.errorType === "not_installed" || root.errorType === "permission"
                 width: parent.width
-                implicitHeight: cmdText.implicitHeight + Style.space(12)
-                color: Util.alpha(Commons.Color.background, 0.55)
-                border.width: 1
-                border.color: Util.alpha(root.fg, 0.12)
-                radius: Style.cornerRadius
-
-                Text {
-                  id: cmdText
-                  textFormat: Text.PlainText
-                  anchors.fill: parent
-                  anchors.margins: Style.space(6)
-                  wrapMode: Text.WrapAnywhere
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  color: root.themePalette.green || root.themeAccent
-                  text: root.errorType === "not_installed"
-                    ? "sudo pacman -S bandwhich"
-                    : ("sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
-                       + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
-                       + " && sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
-                       + root.binaryPath)
-                }
+                commandText: root.errorType === "not_installed"
+                  ? "sudo pacman -S bandwhich"
+                  : root.restrictGrantCommand
+                textColor: root.themePalette.green || root.themeAccent
+                fgColor: root.fg
+                bgColor: Util.alpha(Commons.Color.background, 0.55)
+                fontFamily: root.fontFamily
+                copyFn: root.copyToClipboard
               }
 
               Text {
@@ -600,7 +743,7 @@ Panel {
                 width: parent.width
                 wrapMode: Text.Wrap
                 visible: root.errorType === "permission"
-                text: "Granting capabilities is limited to members of the bandwhich group on " + root.binaryPath + ". Log out and back in after adding $USER so group membership takes effect."
+                text: "Granting capabilities is limited to members of the bandwhich group on " + root.binaryPath + ". Reboot (or restart systemd --user after logging out) after adding $USER so group membership takes effect."
                 color: root.dimFg
                 font.family: root.fontFamily
                 font.pixelSize: Style.font.caption
@@ -636,40 +779,38 @@ Panel {
                   font.pixelSize: Style.font.caption
                   font.bold: true
                 }
-                Text {
-                  textFormat: Text.PlainText
-                  width: Math.max(80, warnCol.width - warnIcon.implicitWidth - warnCol.spacing)
-                  wrapMode: Text.Wrap
-                  text: root.warningMessage !== ""
-                    ? root.warningMessage
-                    : (root.binaryPath + " retains broad world-executable permissions with capture capabilities. Restrict execution to the bandwhich group:")
+                TextEdit {
+                  id: warnText
+                  textFormat: TextEdit.PlainText
+                  readOnly: true
+                  selectByMouse: true
+                  width: Math.max(80, warnCol.width - warnIcon.implicitWidth - warnCol.spacing - (warnCopyBtn.visible ? warnCopyBtn.width + warnCol.spacing : 0))
+                  wrapMode: TextEdit.Wrap
+                  text: root.displayWarningText
                   color: root.fg
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
+                CopyButton {
+                  id: warnCopyBtn
+                  visible: !root.broadCapabilityGrant
+                  copySource: warnText
+                  fgColor: root.fg
+                  copiedColor: root.themePalette.green || root.themeAccent
+                  fontFamily: root.fontFamily
+                  copyFn: root.copyToClipboard
+                }
               }
 
-              Rectangle {
+              CopyableCommandBox {
                 visible: root.broadCapabilityGrant
                 width: parent.width
-                implicitHeight: restrictCmdText.implicitHeight + Style.space(10)
-                color: Util.alpha(Commons.Color.background, 0.55)
-                border.width: 1
-                border.color: Util.alpha(root.fg, 0.12)
-                radius: Style.cornerRadius
-
-                Text {
-                  id: restrictCmdText
-                  textFormat: Text.PlainText
-                  anchors.fill: parent
-                  anchors.margins: Style.space(5)
-                  wrapMode: Text.WrapAnywhere
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
-                  color: root.themePalette.green || root.themeAccent
-                  text: "sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
-                    + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
-                }
+                commandText: root.restrictGrantCommand
+                textColor: root.themePalette.green || root.themeAccent
+                fgColor: root.fg
+                bgColor: Util.alpha(Commons.Color.background, 0.55)
+                fontFamily: root.fontFamily
+                copyFn: root.copyToClipboard
               }
             }
           }

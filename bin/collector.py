@@ -13,8 +13,11 @@ import subprocess
 import fcntl
 import signal
 import ctypes
+import grp
+import pwd
 import socket
 import stat
+import struct
 import tempfile
 from datetime import date
 from pathlib import Path
@@ -33,6 +36,12 @@ TRUSTED_BANDWHICH_PATHS = (
 )
 MAX_ERR_LOG_BYTES = 65536
 MAX_RECOVERY_STATS_BYTES = 1024 * 1024
+MAX_MIGRATION_FILE_BYTES = MAX_RECOVERY_STATS_BYTES
+MAX_MIGRATION_TOTAL_BYTES = 8 * 1024 * 1024
+MAX_MIGRATION_ENTRIES = 1024
+MAX_STDOUT_LINE_BYTES = 65536
+MAX_TICK_LINES = 10000
+MAX_PORT_MAPPINGS = 20000
 LEGACY_OVERSIZED_WARNING = (
     "Legacy history could not be imported because legacy stats.json exceeds the "
     "1 MiB recovery size limit; existing state and legacy files were preserved."
@@ -312,8 +321,31 @@ def _has_migration_marker(root_fd: int) -> bool:
     return True
 
 
-def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip_stats: bool = False):
-    """Copy legacy_path into a private 0o700 staging dir and verify all expected entries."""
+def _copy_stream_bounded(src_f, dst_f, max_bytes: int, target_name: str) -> int:
+    """Copy up to max_bytes from src_f to dst_f in fixed chunks, raising EFBIG if exceeded."""
+    total = 0
+    chunk_size = 65536
+    while True:
+        chunk = src_f.read(chunk_size)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise OSError(errno.EFBIG, f"Legacy migration exceeds {max_bytes}-byte copy limit", target_name)
+        dst_f.write(chunk)
+    return total
+
+
+def _stage_legacy_tree(
+    legacy_path: Path,
+    state_path: Path,
+    parent_fd: int,
+    skip_stats: bool = False,
+    max_file_bytes: int = MAX_MIGRATION_FILE_BYTES,
+    max_total_bytes: int = MAX_MIGRATION_TOTAL_BYTES,
+    max_entries: int = MAX_MIGRATION_ENTRIES,
+):
+    """Copy legacy_path into a private 0o700 staging dir within hard size/entry bounds and verify entries."""
     src_root_fd = None
     dst_root_fd = None
     staging_path = None
@@ -321,6 +353,8 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip
     expected_dirs = []
     expected_files = []
     legacy_has_stats = False
+    total_copied_bytes = 0
+    seen_entries = 0
     try:
         src_root_fd = _open_dir_nofollow(legacy_path)
         try:
@@ -357,6 +391,9 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip
                             continue
                         if skip_stats and rel_parts == () and entry.name == "stats.json":
                             continue
+                        seen_entries += 1
+                        if seen_entries > max_entries:
+                            raise OSError(errno.EFBIG, f"Legacy state exceeds {max_entries} entries", os.fspath(legacy_path))
                         if entry.is_symlink():
                             if rel_parts == () and entry.name == "stats.json":
                                 raise OSError(errno.ELOOP, "Refusing symlinked legacy stats.json", os.fspath(legacy_path / "stats.json"))
@@ -385,6 +422,12 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip
                         elif entry.is_file(follow_symlinks=False):
                             src_file_fd = _open_file_nofollow(entry.name, dir_fd=cur_src_fd)
                             st_src_file = os.fstat(src_file_fd)
+                            if st_src_file.st_size > max_file_bytes:
+                                os.close(src_file_fd)
+                                raise OSError(errno.EFBIG, f"Legacy file exceeds {max_file_bytes}-byte limit", entry.name)
+                            if total_copied_bytes + st_src_file.st_size > max_total_bytes:
+                                os.close(src_file_fd)
+                                raise OSError(errno.EFBIG, f"Legacy state exceeds {max_total_bytes}-byte total limit", entry.name)
                             dst_file_fd = None
                             try:
                                 dst_file_fd = os.open(
@@ -399,11 +442,13 @@ def _stage_legacy_tree(legacy_path: Path, state_path: Path, parent_fd: int, skip
                                 if dst_file_fd is not None:
                                     os.close(dst_file_fd)
                                 raise
+                            remaining_allowed = min(max_file_bytes, max_total_bytes - total_copied_bytes)
                             with os.fdopen(src_file_fd, "rb") as src_f, os.fdopen(dst_file_fd, "wb") as dst_f:
-                                shutil.copyfileobj(src_f, dst_f)
+                                copied_bytes = _copy_stream_bounded(src_f, dst_f, remaining_allowed, entry.name)
                                 dst_f.flush()
                                 os.fsync(dst_f.fileno())
-                            expected_files.append((rel_parts + (entry.name,), st_src_file.st_size))
+                            total_copied_bytes += copied_bytes
+                            expected_files.append((rel_parts + (entry.name,), copied_bytes))
                 os.fsync(cur_dst_fd)
             finally:
                 os.close(cur_src_fd)
@@ -1286,17 +1331,22 @@ def load_state(dir_fd: int = None):
             return _build_default_state(today)
 
         try:
-            st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode):
-                raise OSError(errno.EINVAL, "stats.json is not a regular file")
-            with os.fdopen(fd, "r", encoding="utf-8") as f:
-                fd = -1
-                raw_text = f.read()
-        finally:
-            if fd >= 0:
-                os.close(fd)
+            try:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode):
+                    raise OSError(errno.EINVAL, "stats.json is not a regular file")
+                if st.st_size > MAX_RECOVERY_STATS_BYTES:
+                    raise ValueError(f"stats.json exceeds {MAX_RECOVERY_STATS_BYTES}-byte read limit")
+                with os.fdopen(fd, "rb") as f:
+                    fd = -1
+                    raw_bytes = f.read(MAX_RECOVERY_STATS_BYTES + 1)
+                if len(raw_bytes) > MAX_RECOVERY_STATS_BYTES:
+                    raise ValueError(f"stats.json exceeds {MAX_RECOVERY_STATS_BYTES}-byte read limit")
+                raw_text = raw_bytes.decode("utf-8")
+            finally:
+                if fd >= 0:
+                    os.close(fd)
 
-        try:
             data = json.loads(raw_text)
             data = sanitize_state(data, require_date=True)
         except (json.JSONDecodeError, UnicodeDecodeError, ValueError, TypeError) as e:
@@ -1476,13 +1526,28 @@ def _read_lock_pid(dir_fd: int) -> str:
                 pass
 
 
+def _restrict_bandwhich_command(bandwhich_path: str) -> str:
+    return (
+        f"(sudo setfacl -b {bandwhich_path} 2>/dev/null || true) && "
+        "sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
+        f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path} && "
+        f"sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' {bandwhich_path}"
+    )
+
+
 def _permission_error_message(bandwhich_path: str) -> str:
     return (
         f"Insufficient permissions for {bandwhich_path}. Run: "
-        f"sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
-        f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path} && "
-        f"sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' {bandwhich_path} "
-        "(then log out and back in for group membership to take effect)."
+        f"{_restrict_bandwhich_command(bandwhich_path)} "
+        "(then reboot, or restart systemd --user after logging out, for group membership to take effect)."
+    )
+
+
+def _group_reload_message(bandwhich_path: str) -> str:
+    return (
+        f"{bandwhich_path} is configured for the bandwhich group and your account is already a member, "
+        "but the active systemd user session does not have the bandwhich group loaded yet. "
+        "Reboot (or restart your user session manager) to start capturing bandwidth."
     )
 
 
@@ -1505,33 +1570,158 @@ def resolve_bandwhich_binary(candidates=TRUSTED_BANDWHICH_PATHS, stat_fn=os.lsta
 
 def _broad_grant_warning_message(bandwhich_path: str) -> str:
     return (
-        f"{bandwhich_path} retains broad world-executable permissions with capture capabilities. "
-        "Restrict execution to the bandwhich group: "
-        f"sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
-        f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path}"
+        f"{bandwhich_path} retains broad capture permissions beyond root and the bandwhich group. "
+        f"Restrict execution and restore capabilities: {_restrict_bandwhich_command(bandwhich_path)}"
     )
 
 
-def _binary_has_broad_privilege(bandwhich_path: str, stat_fn=os.lstat, xattr_fn=None) -> bool:
-    """Return True when bandwhich_path is world-accessible (mode & 0o007) with file caps or setuid."""
+def _is_bandwhich_group(gid: int, grgid_fn=None) -> bool:
+    if grgid_fn is None:
+        grgid_fn = grp.getgrgid
+    try:
+        return grgid_fn(gid).gr_name == "bandwhich"
+    except (KeyError, OSError):
+        return False
+
+
+def _acl_grants_broad_access(acl_blob: bytes, owning_gid: int, grgid_fn=None) -> bool:
+    # Linux system.posix_acl_access xattr: <I version (2) followed by <HHI entries.
+    if len(acl_blob) < 12 or (len(acl_blob) - 4) % 8 != 0:
+        return False
+    (version,) = struct.unpack("<I", acl_blob[:4])
+    if version != 2:
+        return False
+    entries = [struct.unpack("<HHI", acl_blob[i : i + 8]) for i in range(4, len(acl_blob), 8)]
+    mask = 0o7
+    for tag, perm, _eid in entries:
+        if tag == 0x10:  # ACL_MASK
+            mask = perm & 0o7
+            break
+    for tag, perm, eid in entries:
+        if tag == 0x20:  # ACL_OTHER
+            if (perm & 0o7) != 0:
+                return True
+        elif tag == 0x02:  # ACL_USER
+            if (perm & mask & 0o7) != 0 and eid != 0:
+                return True
+        elif tag == 0x08:  # ACL_GROUP
+            if (perm & mask & 0o7) != 0 and eid != 0 and not _is_bandwhich_group(eid, grgid_fn=grgid_fn):
+                return True
+        elif tag == 0x04:  # ACL_GROUP_OBJ
+            if (
+                (perm & mask & 0o7) != 0
+                and owning_gid != 0
+                and not _is_bandwhich_group(owning_gid, grgid_fn=grgid_fn)
+            ):
+                return True
+    return False
+
+
+def _binary_has_broad_privilege(
+    bandwhich_path: str,
+    stat_fn=os.lstat,
+    xattr_fn=None,
+    grgid_fn=None,
+) -> bool:
+    """Return True when bandwhich_path with caps/setuid is runnable outside root and bandwhich."""
     try:
         st = stat_fn(bandwhich_path)
     except OSError:
         return False
     if not stat.S_ISREG(st.st_mode):
         return False
-    if (st.st_mode & 0o007) == 0:
-        return False
-    if (st.st_mode & stat.S_ISUID) != 0:
-        return True
     if xattr_fn is None:
         xattr_fn = getattr(os, "getxattr", None)
-    if xattr_fn is None:
+
+    def _get_xattr(attr_name: str):
+        if xattr_fn is None:
+            return None
+        try:
+            return xattr_fn(bandwhich_path, attr_name)
+        except OSError:
+            return None
+
+    has_suid = (st.st_mode & stat.S_ISUID) != 0
+    has_caps = bool(_get_xattr("security.capability"))
+    if not has_suid and not has_caps:
         return False
+    if (st.st_mode & 0o007) != 0:
+        return True
+    if (st.st_mode & 0o070) != 0 and st.st_gid != 0 and not _is_bandwhich_group(st.st_gid, grgid_fn=grgid_fn):
+        return True
+    acl_blob = _get_xattr("system.posix_acl_access")
+    if acl_blob and _acl_grants_broad_access(acl_blob, st.st_gid, grgid_fn=grgid_fn):
+        return True
+    return False
+
+
+def _pending_group_reload(
+    bandwhich_path: str,
+    stat_fn=os.lstat,
+    xattr_fn=None,
+    grgid_fn=None,
+    grnam_fn=None,
+    getgroups_fn=None,
+    pwuid_fn=None,
+) -> bool:
+    """Return True when bandwhich is configured for group 'bandwhich' and user is a member, but session lacks its GID."""
     try:
-        return bool(xattr_fn(bandwhich_path, "security.capability"))
+        st = stat_fn(bandwhich_path)
     except OSError:
         return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0:
+        return False
+    if (st.st_mode & 0o050) == 0 or not _is_bandwhich_group(st.st_gid, grgid_fn=grgid_fn):
+        return False
+    if _binary_has_broad_privilege(bandwhich_path, stat_fn=stat_fn, xattr_fn=xattr_fn, grgid_fn=grgid_fn):
+        return False
+    if xattr_fn is None:
+        xattr_fn = getattr(os, "getxattr", None)
+    has_suid = (st.st_mode & stat.S_ISUID) != 0
+    has_caps = False
+    if xattr_fn is not None:
+        try:
+            has_caps = bool(xattr_fn(bandwhich_path, "security.capability"))
+        except OSError:
+            has_caps = False
+    if not has_suid and not has_caps:
+        return False
+    if grnam_fn is None:
+        grnam_fn = grp.getgrnam
+    if getgroups_fn is None:
+        getgroups_fn = os.getgroups
+    if pwuid_fn is None:
+        pwuid_fn = pwd.getpwuid
+    try:
+        bw_group = grnam_fn("bandwhich")
+        username = pwuid_fn(os.getuid()).pw_name
+        active_groups = set(getgroups_fn())
+    except (KeyError, OSError):
+        return False
+    is_member = (username in bw_group.gr_mem) or (os.getgid() == bw_group.gr_gid)
+    return is_member and (bw_group.gr_gid not in active_groups)
+
+
+def _permission_failure(
+    bandwhich_path: str,
+    stat_fn=os.lstat,
+    xattr_fn=None,
+    grgid_fn=None,
+    grnam_fn=None,
+    getgroups_fn=None,
+    pwuid_fn=None,
+):
+    if _pending_group_reload(
+        bandwhich_path,
+        stat_fn=stat_fn,
+        xattr_fn=xattr_fn,
+        grgid_fn=grgid_fn,
+        grnam_fn=grnam_fn,
+        getgroups_fn=getgroups_fn,
+        pwuid_fn=pwuid_fn,
+    ):
+        return False, "group_reload", _group_reload_message(bandwhich_path)
+    return False, "permission", _permission_error_message(bandwhich_path)
 
 
 def check_bandwhich(
@@ -1540,6 +1730,11 @@ def check_bandwhich(
     stat_fn=os.lstat,
     run_fn=subprocess.run,
     xattr_fn=None,
+    grgid_fn=None,
+    access_fn=None,
+    grnam_fn=None,
+    getgroups_fn=None,
+    pwuid_fn=None,
 ):
     bandwhich_path = resolve_bandwhich_binary(candidates=candidates, stat_fn=stat_fn)
     if not bandwhich_path:
@@ -1549,9 +1744,31 @@ def check_bandwhich(
             "bandwhich is not installed in a trusted root-owned system path (/usr/bin/bandwhich). Please install it (e.g. sudo pacman -S bandwhich).",
         )
 
+    if access_fn is None:
+        access_fn = os.access if stat_fn is os.lstat else (lambda _p, _m: True)
+    try:
+        executable = access_fn(bandwhich_path, os.X_OK)
+    except OSError:
+        executable = False
+    if not executable:
+        return _permission_failure(
+            bandwhich_path,
+            stat_fn=stat_fn,
+            xattr_fn=xattr_fn,
+            grgid_fn=grgid_fn,
+            grnam_fn=grnam_fn,
+            getgroups_fn=getgroups_fn,
+            pwuid_fn=pwuid_fn,
+        )
+
     broad_warning = (
         _broad_grant_warning_message(bandwhich_path)
-        if _binary_has_broad_privilege(bandwhich_path, stat_fn=stat_fn, xattr_fn=xattr_fn)
+        if _binary_has_broad_privilege(
+            bandwhich_path,
+            stat_fn=stat_fn,
+            xattr_fn=xattr_fn,
+            grgid_fn=grgid_fn,
+        )
         else ""
     )
 
@@ -1578,6 +1795,28 @@ def check_bandwhich(
         if broad_warning:
             return True, "warning", broad_warning
         return True, "", ""
+    except PermissionError:
+        return _permission_failure(
+            bandwhich_path,
+            stat_fn=stat_fn,
+            xattr_fn=xattr_fn,
+            grgid_fn=grgid_fn,
+            grnam_fn=grnam_fn,
+            getgroups_fn=getgroups_fn,
+            pwuid_fn=pwuid_fn,
+        )
+    except OSError as e:
+        if e.errno == errno.EACCES:
+            return _permission_failure(
+                bandwhich_path,
+                stat_fn=stat_fn,
+                xattr_fn=xattr_fn,
+                grgid_fn=grgid_fn,
+                grnam_fn=grnam_fn,
+                getgroups_fn=getgroups_fn,
+                pwuid_fn=pwuid_fn,
+            )
+        return False, "error", str(e)
     except Exception as e:
         return False, "error", str(e)
 
@@ -1602,31 +1841,98 @@ def _spawn_bandwhich(bandwhich_bin: str, state_dir_fd: int, popen_fn=subprocess.
         0o600,
         dir_fd=state_dir_fd,
     )
-    err_f = None
     try:
         st_err = os.fstat(err_fd)
         if not stat.S_ISREG(st_err.st_mode):
             raise OSError(errno.EINVAL, "bandwhich_err.log is not a regular file")
         os.fchmod(err_fd, 0o600)
-        err_f = os.fdopen(err_fd, "w", encoding="utf-8")
-        err_fd = -1
-        return popen_fn(
-            [bandwhich_bin, "--raw", "--no-resolve", "--connections", "-u", "bin-bytes"],
-            stdout=subprocess.PIPE,
-            stderr=err_f,
-            preexec_fn=_set_pdeathsig,
-        )
     finally:
-        if err_f is not None:
-            try:
-                err_f.close()
-            except Exception:
-                pass
-        elif err_fd >= 0:
-            try:
-                os.close(err_fd)
-            except OSError:
-                pass
+        try:
+            os.close(err_fd)
+        except OSError:
+            pass
+    return popen_fn(
+        [bandwhich_bin, "--raw", "--no-resolve", "--connections", "-u", "bin-bytes"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=_set_pdeathsig,
+    )
+
+
+def _append_err_log_bounded(
+    state_dir_fd: int,
+    chunk: bytes,
+    written: int,
+    max_bytes: int = MAX_ERR_LOG_BYTES,
+) -> int:
+    if not chunk or written >= max_bytes:
+        return written
+    to_write = chunk[: max_bytes - written]
+    fd = os.open(
+        "bandwhich_err.log",
+        os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600,
+        dir_fd=state_dir_fd,
+    )
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.EINVAL, "bandwhich_err.log is not a regular file")
+        os.fchmod(fd, 0o600)
+        mv = memoryview(to_write)
+        offset = 0
+        while offset < len(mv):
+            n = os.write(fd, mv[offset:])
+            if n <= 0:
+                break
+            offset += n
+        return written + offset
+    finally:
+        os.close(fd)
+
+
+def _consume_stdout_bytes(
+    stream_state: dict,
+    chunk: bytes,
+    max_line_bytes: int = MAX_STDOUT_LINE_BYTES,
+) -> list[bytes]:
+    """Split stdout bytes into bounded lines, dropping any single line exceeding max_line_bytes."""
+    if not chunk:
+        buf = stream_state.get("buf", b"")
+        discarding = stream_state.get("discarding", False)
+        stream_state["buf"] = b""
+        stream_state["discarding"] = False
+        if discarding or not buf:
+            return []
+        return [buf]
+
+    lines = []
+    data = chunk
+    while data:
+        if stream_state.get("discarding"):
+            nl_idx = data.find(b"\n")
+            if nl_idx == -1:
+                break
+            data = data[nl_idx + 1 :]
+            stream_state["discarding"] = False
+            continue
+
+        buf = stream_state.get("buf", b"")
+        nl_idx = data.find(b"\n")
+        if nl_idx != -1:
+            line = buf + data[:nl_idx]
+            data = data[nl_idx + 1 :]
+            stream_state["buf"] = b""
+            if len(line) <= max_line_bytes:
+                lines.append(line)
+        else:
+            if len(buf) + len(data) > max_line_bytes:
+                stream_state["buf"] = b""
+                stream_state["discarding"] = True
+            else:
+                stream_state["buf"] = buf + data
+            break
+    return lines
 
 
 def _read_err_log(state_dir_fd: int, max_bytes: int = MAX_ERR_LOG_BYTES) -> str:
@@ -1676,11 +1982,12 @@ def _reap_process(proc, wait_for_exit: bool = False):
             proc.wait(timeout=1)
         except Exception:
             pass
-    if proc.stdout is not None:
-        try:
-            proc.stdout.close()
-        except Exception:
-            pass
+    for stream in (proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
 
 def run_daemon():
@@ -1772,6 +2079,18 @@ def run_daemon():
 
             try:
                 proc = _spawn_bandwhich(bandwhich_bin, state_dir_fd)
+            except OSError as e:
+                state["status"] = "error"
+                if e.errno == errno.EACCES:
+                    _, err_type, err_msg = _permission_failure(bandwhich_bin)
+                    state["error_type"] = err_type
+                    state["error"] = err_msg
+                else:
+                    state["error_type"] = "error"
+                    state["error"] = str(e)
+                save_state(state, dir_fd=state_dir_fd)
+                _sleep_interruptible(5.0, lambda: stop_requested)
+                continue
             except Exception as e:
                 state["status"] = "error"
                 state["error_type"] = "error"
@@ -1786,31 +2105,47 @@ def run_daemon():
             prev_hw_time = time.time()
 
             stdout_fd = proc.stdout.fileno()
-            buf = b""
-            eof = False
-            while not stop_requested and not restart_for_ifaces and not eof:
+            stderr_fd = proc.stderr.fileno() if proc.stderr is not None else None
+            stream_state = {"buf": b"", "discarding": False}
+            err_written = 0
+            stdout_open = True
+            stderr_open = stderr_fd is not None
+            while not stop_requested and not restart_for_ifaces and stdout_open:
+                watch_fds = [stdout_fd] + ([stderr_fd] if stderr_open else [])
                 try:
-                    readable, _, _ = select.select([stdout_fd], [], [], 0.5)
+                    readable, _, _ = select.select(watch_fds, [], [], 0.5)
                 except InterruptedError:
                     continue
                 if not readable:
+                    continue
+
+                if stderr_open and stderr_fd in readable:
+                    try:
+                        err_chunk = os.read(stderr_fd, 8192)
+                    except InterruptedError:
+                        err_chunk = b""
+                    else:
+                        if not err_chunk:
+                            stderr_open = False
+                        else:
+                            try:
+                                err_written = _append_err_log_bounded(state_dir_fd, err_chunk, err_written)
+                            except OSError:
+                                err_written = MAX_ERR_LOG_BYTES
+
+                if stdout_fd not in readable:
                     continue
                 try:
                     chunk = os.read(stdout_fd, 8192)
                 except InterruptedError:
                     continue
                 if not chunk:
-                    eof = True
-                    if not buf:
+                    stdout_open = False
+                    lines_bytes = _consume_stdout_bytes(stream_state, b"")
+                    if not lines_bytes:
                         break
-                    lines_bytes = [buf]
-                    buf = b""
                 else:
-                    buf += chunk
-                    lines_bytes = []
-                    while b"\n" in buf:
-                        raw_line, buf = buf.split(b"\n", 1)
-                        lines_bytes.append(raw_line)
+                    lines_bytes = _consume_stdout_bytes(stream_state, chunk)
 
                 for raw_line in lines_bytes:
                     line_str = raw_line.decode("utf-8", errors="replace").strip()
@@ -1843,6 +2178,12 @@ def run_daemon():
                                 continue
                             iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
                             if raw_app != "<UNKNOWN>" and raw_app.lower() not in PROXY_DAEMONS:
+                                if len(port_to_app) >= MAX_PORT_MAPPINGS and lport not in port_to_app:
+                                    for p in list(port_to_app.keys()):
+                                        if now - port_to_app[p][1] > 60:
+                                            del port_to_app[p]
+                                    if len(port_to_app) >= MAX_PORT_MAPPINGS:
+                                        port_to_app.pop(next(iter(port_to_app)))
                                 port_to_app[lport] = (normalize_app_name(raw_app), now)
 
                         # Pass 2: attribute bandwidth
@@ -1975,7 +2316,28 @@ def run_daemon():
                             break
                         continue
 
-                    tick_lines.append(line_str)
+                    if len(tick_lines) < MAX_TICK_LINES:
+                        tick_lines.append(line_str)
+
+            # Drain any trailing buffered stderr up to MAX_ERR_LOG_BYTES before closing pipes.
+            if stderr_open and not stop_requested and not restart_for_ifaces:
+                for _ in range(16):
+                    try:
+                        ready_err, _, _ = select.select([stderr_fd], [], [], 0.05)
+                    except InterruptedError:
+                        continue
+                    if not ready_err:
+                        break
+                    try:
+                        err_chunk = os.read(stderr_fd, 8192)
+                    except InterruptedError:
+                        continue
+                    if not err_chunk:
+                        break
+                    try:
+                        err_written = _append_err_log_bounded(state_dir_fd, err_chunk, err_written)
+                    except OSError:
+                        err_written = MAX_ERR_LOG_BYTES
 
             _reap_process(proc, wait_for_exit=(not stop_requested and not restart_for_ifaces))
             rc = proc.returncode
@@ -3176,10 +3538,59 @@ def run_self_check():
             after_fds = len(list(fd_dir.iterdir()))
             assert after_fds == before_fds
 
-            # Capped err_log read
+            # Capped err_log read & bounded write
             (io_state_dir / "bandwhich_err.log").write_text("A" * (MAX_ERR_LOG_BYTES + 1024), encoding="utf-8")
             capped = _read_err_log(dfd)
             assert len(capped) == MAX_ERR_LOG_BYTES
+            (io_state_dir / "bandwhich_err.log").unlink()
+
+            written = 0
+            for _ in range(10):
+                written = _append_err_log_bounded(dfd, b"E" * 16384, written)
+            assert written == MAX_ERR_LOG_BYTES
+            assert (io_state_dir / "bandwhich_err.log").stat().st_size == MAX_ERR_LOG_BYTES
+
+            # Bounded stdout line splitting drops oversized incomplete lines and recovers on newline
+            stream_state = {"buf": b"", "discarding": False}
+            assert _consume_stdout_bytes(stream_state, b"part1 ", max_line_bytes=32) == []
+            assert _consume_stdout_bytes(stream_state, b"part2\nnext\n", max_line_bytes=32) == [b"part1 part2", b"next"]
+            assert _consume_stdout_bytes(stream_state, b"X" * 40, max_line_bytes=32) == []
+            assert stream_state["discarding"] is True and stream_state["buf"] == b""
+            assert _consume_stdout_bytes(stream_state, b"more_oversized\nok\n", max_line_bytes=32) == [b"ok"]
+            assert _consume_stdout_bytes(stream_state, b"Y" * 50 + b"\nafter\n", max_line_bytes=32) == [b"after"]
+
+            # Oversized stats.json is quarantined during load_state
+            (io_state_dir / "stats.json").unlink(missing_ok=True)
+            (io_state_dir / "stats.json").write_bytes(b"{" + b" " * (MAX_RECOVERY_STATS_BYTES + 16))
+            recovered_oversized = load_state(dir_fd=dfd)
+            assert recovered_oversized["today_down"] == 0
+            assert not (io_state_dir / "stats.json").exists()
+
+            # Migration staging enforces per-file and total byte limits
+            huge_parent_fd = _open_dir_nofollow(tmp_path)
+            try:
+                huge_src = tmp_path / "huge_legacy_src"
+                huge_src.mkdir()
+                (huge_src / "big.bin").write_bytes(b"Z" * (MAX_MIGRATION_FILE_BYTES + 1))
+                huge_rejected = False
+                try:
+                    _stage_legacy_tree(huge_src, tmp_path / "huge_legacy_dst", huge_parent_fd)
+                except OSError as exc:
+                    huge_rejected = exc.errno == errno.EFBIG
+                assert huge_rejected is True
+
+                total_src = tmp_path / "total_legacy_src"
+                total_src.mkdir()
+                for idx in range(9):
+                    (total_src / f"chunk_{idx}.bin").write_bytes(b"T" * MAX_MIGRATION_FILE_BYTES)
+                total_rejected = False
+                try:
+                    _stage_legacy_tree(total_src, tmp_path / "total_legacy_dst", huge_parent_fd)
+                except OSError as exc:
+                    total_rejected = exc.errno == errno.EFBIG
+                assert total_rejected is True
+            finally:
+                os.close(huge_parent_fd)
 
             # acquire_daemon_lock closes lock_fd when flock fails
             lock_fd1 = acquire_daemon_lock(dir_fd=dfd)
@@ -3231,15 +3642,78 @@ def run_self_check():
         assert em_perm.index("chmod 750 /trusted/bw") < em_perm.index("setcap ")
         assert build_status_payload({}, binary_path="/usr/bin/bandwhich")["binary_path"] == "/usr/bin/bandwhich"
 
-        # Broad grant detection: 0o755 + file capability or setuid must surface warning, while 0o750 is clean
+        class _GrEnt:
+            def __init__(self, name):
+                self.gr_name = name
+
+        def _grgid_mock(gid):
+            if gid == 999:
+                return _GrEnt("bandwhich")
+            if gid == 100:
+                return _GrEnt("users")
+            if gid == 0:
+                return _GrEnt("root")
+            raise KeyError(gid)
+
+        def _mock_stat_gid_factory(mode, uid=0, gid=0):
+            return lambda _p: os.stat_result((mode, 1, 1, 1, uid, gid, 100, 0, 0, 0))
+
+        def _pack_acl(entries):
+            return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", tag, perm, eid) for tag, perm, eid in entries)
+
+        # Broad grant detection: 0o755, non-bandwhich group, or POSIX ACL with caps/setuid must flag warning
         ok_broad, et_broad, em_broad = check_bandwhich(
             probe=True,
             candidates=("/trusted/bw",),
             stat_fn=_mock_stat_factory(stat.S_IFREG | 0o755, uid=0),
             run_fn=lambda *a, **kw: _ProcRes(0, ""),
-            xattr_fn=lambda _p, _attr: b"\x01\x00\x00\x02",
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else b"",
+            grgid_fn=_grgid_mock,
         )
-        assert ok_broad is True and et_broad == "warning" and "chmod 750 /trusted/bw" in em_broad
+        assert ok_broad is True and et_broad == "warning"
+        assert "setfacl -b /trusted/bw" in em_broad
+        assert "chmod 750 /trusted/bw" in em_broad
+        assert "setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /trusted/bw" in em_broad
+        assert em_broad.index("chmod 750 /trusted/bw") < em_broad.index("setcap ")
+
+        ok_broad_grp, et_broad_grp, em_broad_grp = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=100),
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else b"",
+            grgid_fn=_grgid_mock,
+        )
+        assert ok_broad_grp is True and et_broad_grp == "warning" and "setcap " in em_broad_grp
+
+        acl_user_grant = _pack_acl([(1, 7, 0xFFFFFFFF), (2, 5, 1000), (4, 5, 0xFFFFFFFF), (16, 5, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)])
+        ok_broad_acl_user, et_broad_acl_user, _ = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else acl_user_grant,
+            grgid_fn=_grgid_mock,
+        )
+        assert ok_broad_acl_user is True and et_broad_acl_user == "warning"
+
+        acl_grp_grant = _pack_acl([(1, 7, 0xFFFFFFFF), (4, 5, 0xFFFFFFFF), (8, 5, 100), (16, 5, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)])
+        ok_broad_acl_grp, et_broad_acl_grp, _ = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else acl_grp_grant,
+            grgid_fn=_grgid_mock,
+        )
+        assert ok_broad_acl_grp is True and et_broad_acl_grp == "warning"
+
+        acl_bw_only = _pack_acl([(1, 7, 0xFFFFFFFF), (4, 5, 0xFFFFFFFF), (8, 5, 999), (16, 5, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF)])
+        ok_restricted_acl, et_restricted_acl, em_restricted_acl = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else acl_bw_only,
+            grgid_fn=_grgid_mock,
+        )
+        assert ok_restricted_acl is True and et_restricted_acl == "" and em_restricted_acl == ""
 
         ok_broad_ro, et_broad_ro, _ = check_bandwhich(
             probe=False,
@@ -3252,9 +3726,10 @@ def run_self_check():
         ok_restricted, et_restricted, em_restricted = check_bandwhich(
             probe=True,
             candidates=("/trusted/bw",),
-            stat_fn=_mock_stat_factory(stat.S_IFREG | 0o750, uid=0),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
             run_fn=lambda *a, **kw: _ProcRes(0, ""),
             xattr_fn=lambda _p, _attr: b"\x01\x00\x00\x02",
+            grgid_fn=_grgid_mock,
         )
         assert ok_restricted is True and et_restricted == "" and em_restricted == ""
 
@@ -3276,6 +3751,45 @@ def run_self_check():
             run_fn=lambda *a, **kw: _ProcRes(2, "fatal crash"),
         )
         assert ok_err is False and et_err == "error" and "fatal crash" in em_err
+
+        # Non-executable restricted binary (e.g. group added in DB but session not relogged) surfaces 'permission'
+        ok_eacces_ro, et_eacces_ro, em_eacces_ro = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            access_fn=lambda _p, _m: False,
+            grgid_fn=_grgid_mock,
+        )
+        assert ok_eacces_ro is False and et_eacces_ro == "permission" and "bandwhich" in em_eacces_ro
+
+        def _raise_eacces(*args, **kwargs):
+            raise PermissionError(errno.EACCES, "Permission denied", "/trusted/bw")
+
+        ok_eacces_probe, et_eacces_probe, em_eacces_probe = check_bandwhich(
+            probe=True,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            run_fn=_raise_eacces,
+            access_fn=lambda _p, _m: True,
+            grgid_fn=_grgid_mock,
+            grnam_fn=lambda _name: type("Gr", (), {"gr_gid": 999, "gr_mem": []})(),
+        )
+        assert ok_eacces_probe is False and et_eacces_probe == "permission" and "setcap" in em_eacces_probe
+
+        # When /etc/group already contains the user and /usr/bin/bandwhich is restricted with caps,
+        # EACCES surfaces 'group_reload' rather than asking to re-run setcap/chown.
+        ok_reload, et_reload, em_reload = check_bandwhich(
+            probe=False,
+            candidates=("/trusted/bw",),
+            stat_fn=_mock_stat_gid_factory(stat.S_IFREG | 0o750, uid=0, gid=999),
+            xattr_fn=lambda _p, attr: b"\x01\x00\x00\x02" if attr == "security.capability" else b"",
+            access_fn=lambda _p, _m: False,
+            grgid_fn=_grgid_mock,
+            grnam_fn=lambda _name: type("Gr", (), {"gr_gid": 999, "gr_mem": ["alice"]})(),
+            getgroups_fn=lambda: [1000],
+            pwuid_fn=lambda _uid: type("Pw", (), {"pw_name": "alice"})(),
+        )
+        assert ok_reload is False and et_reload == "group_reload" and "Reboot" in em_reload
 
         ok_none, et_none, _ = check_bandwhich(probe=True, candidates=(str(user_bin),))
         assert ok_none is False and et_none == "not_installed"
