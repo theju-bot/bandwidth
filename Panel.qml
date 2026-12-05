@@ -31,8 +31,8 @@ Panel {
   readonly property string warningMessage: root.hostWidget ? root.hostWidget.warningMessage : ""
   readonly property string binaryPath: (root.hostWidget && root.hostWidget.binaryPath) ? root.hostWidget.binaryPath : "/usr/bin/bandwhich"
   readonly property bool broadCapabilityGrant: root.hostWidget ? Boolean(root.hostWidget.broadCapabilityGrant) : false
-  readonly property string restrictGrantCommand: "(sudo setfacl -b " + root.binaryPath
-    + " 2>/dev/null || true) && sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
+  readonly property string restrictGrantCommand: "sudo setfacl -b " + root.binaryPath
+    + " && sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && sudo chown root:bandwhich "
     + root.binaryPath + " && sudo chmod 750 " + root.binaryPath
     + " && sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' "
     + root.binaryPath

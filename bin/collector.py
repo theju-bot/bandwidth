@@ -1528,7 +1528,7 @@ def _read_lock_pid(dir_fd: int) -> str:
 
 def _restrict_bandwhich_command(bandwhich_path: str) -> str:
     return (
-        f"(sudo setfacl -b {bandwhich_path} 2>/dev/null || true) && "
+        f"sudo setfacl -b {bandwhich_path} && "
         "sudo groupadd -f bandwhich && sudo usermod -aG bandwhich $USER && "
         f"sudo chown root:bandwhich {bandwhich_path} && sudo chmod 750 {bandwhich_path} && "
         f"sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' {bandwhich_path}"
@@ -3639,7 +3639,9 @@ def run_self_check():
         assert "chown root:bandwhich /trusted/bw" in em_perm
         assert "chmod 750 /trusted/bw" in em_perm
         assert "setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /trusted/bw" in em_perm
-        assert em_perm.index("chmod 750 /trusted/bw") < em_perm.index("setcap ")
+        assert "sudo setfacl -b /trusted/bw &&" in em_perm
+        assert "|| true" not in em_perm
+        assert em_perm.index("setfacl -b /trusted/bw") < em_perm.index("chmod 750 /trusted/bw") < em_perm.index("setcap ")
         assert build_status_payload({}, binary_path="/usr/bin/bandwhich")["binary_path"] == "/usr/bin/bandwhich"
 
         class _GrEnt:
@@ -3671,10 +3673,11 @@ def run_self_check():
             grgid_fn=_grgid_mock,
         )
         assert ok_broad is True and et_broad == "warning"
-        assert "setfacl -b /trusted/bw" in em_broad
+        assert "sudo setfacl -b /trusted/bw &&" in em_broad
+        assert "|| true" not in em_broad
         assert "chmod 750 /trusted/bw" in em_broad
         assert "setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /trusted/bw" in em_broad
-        assert em_broad.index("chmod 750 /trusted/bw") < em_broad.index("setcap ")
+        assert em_broad.index("setfacl -b /trusted/bw") < em_broad.index("chmod 750 /trusted/bw") < em_broad.index("setcap ")
 
         ok_broad_grp, et_broad_grp, em_broad_grp = check_bandwhich(
             probe=False,
