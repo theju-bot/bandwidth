@@ -52,6 +52,10 @@ Panel {
   // Active tab: 0 = Overview, 1 = Live Activity, 2 = Usage History
   property int currentTab: 0
 
+  // Selected Live Activity process snapshot (persists across updates and after process ends)
+  property string selectedLiveAppName: ""
+  property var selectedLiveAppDetails: null
+
   readonly property string fontFamily: Style.font.family
   readonly property color themeAccent: Commons.Color.accent
   readonly property color fg: Commons.Color.popups.text || Commons.Color.foreground
@@ -65,9 +69,18 @@ Panel {
     { tabIndex: 2, icon: "󰥔", label: "Usage History" }
   ]
 
-  readonly property var activeRows: root.currentTab === 0
-    ? (root.overviewApps || [])
-    : (root.currentTab === 1 ? (root.currentApps || []) : (root.daysHistory || []))
+  readonly property var activeRows: {
+    if (root.currentTab === 0) return root.overviewApps || [];
+    if (root.currentTab === 2) return root.daysHistory || [];
+    const apps = Array.isArray(root.currentApps) ? root.currentApps : [];
+    if (!root.selectedLiveAppName || !root.selectedLiveAppDetails) return apps;
+    for (let i = 0; i < apps.length; i++) {
+      if (apps[i] && String(apps[i].name || "") === root.selectedLiveAppName) {
+        return apps;
+      }
+    }
+    return apps.concat([root.selectedLiveAppDetails]);
+  }
 
   property var themePalette: ({})
 
@@ -137,8 +150,66 @@ Panel {
     return false;
   }
 
+  function buildLiveAppSnapshot(app, ended) {
+    const src = app || {};
+    const isEnded = Boolean(ended);
+    const hasPid = src.pid !== undefined && src.pid !== null && isFinite(Number(src.pid)) && Number(src.pid) > 0;
+    const hasPidCount = src.pid_count !== undefined && src.pid_count !== null && isFinite(Number(src.pid_count)) && Number(src.pid_count) > 0;
+    const hasConns = src.connections !== undefined && src.connections !== null && isFinite(Number(src.connections)) && Number(src.connections) >= 0;
+    return {
+      name: String(src.name || ""),
+      up_bps: isEnded ? 0 : (Number(src.up_bps) || 0),
+      down_bps: isEnded ? 0 : (Number(src.down_bps) || 0),
+      total_bps: isEnded ? 0 : (Number(src.total_bps) || 0),
+      exe: String(src.exe || ""),
+      pid: hasPid ? Number(src.pid) : 0,
+      pid_count: hasPidCount ? Number(src.pid_count) : 0,
+      user: String(src.user || ""),
+      unit: String(src.unit || ""),
+      connections: hasConns ? Number(src.connections) : -1,
+      interfaces: Array.isArray(src.interfaces) ? src.interfaces.slice() : [],
+      protocols: Array.isArray(src.protocols) ? src.protocols.slice() : [],
+      ended: isEnded
+    };
+  }
+
+  function clearLiveSelection() {
+    if (root.selectedLiveAppName !== "") root.selectedLiveAppName = "";
+    if (root.selectedLiveAppDetails !== null) root.selectedLiveAppDetails = null;
+  }
+
+  function toggleLiveAppSelection(app) {
+    if (!app || root.currentTab !== 1) return;
+    const name = String(app.name || "");
+    if (!name) return;
+    if (root.selectedLiveAppName === name) {
+      root.clearLiveSelection();
+      return;
+    }
+    root.selectedLiveAppName = name;
+    root.selectedLiveAppDetails = root.buildLiveAppSnapshot(app, Boolean(app.ended));
+  }
+
+  function syncSelectedLiveApp() {
+    if (!root.selectedLiveAppName) return;
+    const apps = Array.isArray(root.currentApps) ? root.currentApps : [];
+    for (let i = 0; i < apps.length; i++) {
+      const item = apps[i];
+      if (item && String(item.name || "") === root.selectedLiveAppName) {
+        root.selectedLiveAppDetails = root.buildLiveAppSnapshot(item, false);
+        return;
+      }
+    }
+    if (root.selectedLiveAppDetails) {
+      root.selectedLiveAppDetails = root.buildLiveAppSnapshot(root.selectedLiveAppDetails, true);
+    }
+  }
+
+  onCurrentAppsChanged: root.syncSelectedLiveApp()
+
   onOpenedChanged: {
     if (root.opened) root.refresh();
+    else root.clearLiveSelection();
   }
 
   property string _clipboardQueue: ""
@@ -509,7 +580,15 @@ Panel {
         target: root
         function onCurrentTabChanged() {
           tableFlick.contentY = 0
+          root.clearLiveSelection()
         }
+      }
+
+      MouseArea {
+        id: panelDismissMouse
+        anchors.fill: parent
+        acceptedButtons: Qt.LeftButton | Qt.RightButton
+        onClicked: root.clearLiveSelection()
       }
 
       Column {
@@ -897,7 +976,10 @@ Panel {
                     anchors.fill: parent
                     hoverEnabled: true
                     cursorShape: Qt.PointingHandCursor
-                    onClicked: root.currentTab = tabDelegate.modelData.tabIndex
+                    onClicked: {
+                      root.clearLiveSelection()
+                      root.currentTab = tabDelegate.modelData.tabIndex
+                    }
                   }
                 }
               }
@@ -1001,6 +1083,15 @@ Panel {
             policy: ScrollBar.AsNeeded
           }
 
+          MouseArea {
+            id: tableEmptyDismissMouse
+            z: -1
+            width: tableFlick.width
+            height: Math.max(tableFlick.height, tableRowsCol.implicitHeight)
+            acceptedButtons: Qt.LeftButton | Qt.RightButton
+            onClicked: root.clearLiveSelection()
+          }
+
           Column {
             id: tableRowsCol
             width: tableFlick.width
@@ -1032,108 +1123,329 @@ Panel {
                 readonly property bool isHistoryTab: root.currentTab === 2
                 readonly property bool isLiveTab: root.currentTab === 1
                 readonly property bool isTodayRow: rowDelegate.isHistoryTab && rowDelegate.modelData.is_today === true
+                readonly property string appName: String(rowDelegate.modelData.name || "")
+                readonly property bool isExpanded: rowDelegate.isLiveTab && root.selectedLiveAppName !== "" && rowDelegate.appName === root.selectedLiveAppName
+                readonly property var detailData: rowDelegate.isExpanded && root.selectedLiveAppDetails ? root.selectedLiveAppDetails : rowDelegate.modelData
+                readonly property bool isEnded: rowDelegate.isLiveTab && Boolean(rowDelegate.detailData && rowDelegate.detailData.ended === true)
+                readonly property string exePath: rowDelegate.detailData && rowDelegate.detailData.exe ? String(rowDelegate.detailData.exe) : ""
+                readonly property var detailFields: {
+                  if (!rowDelegate.isExpanded || !rowDelegate.detailData) return [];
+                  const d = rowDelegate.detailData;
+                  const pidNum = Number(d.pid);
+                  const pidCountNum = Number(d.pid_count);
+                  const connNum = Number(d.connections);
+                  const ifaces = Array.isArray(d.interfaces) ? d.interfaces : [];
+                  const protos = Array.isArray(d.protocols) ? d.protocols : [];
+                  return [
+                    { label: "PID", value: (isFinite(pidNum) && pidNum > 0) ? String(pidNum) : "Unavailable" },
+                    { label: "Processes", value: (isFinite(pidCountNum) && pidCountNum > 0) ? String(pidCountNum) : "Unavailable" },
+                    { label: "User", value: d.user ? String(d.user) : "Unavailable" },
+                    { label: "Unit", value: d.unit ? String(d.unit) : "Unavailable" },
+                    { label: "Connections", value: (d.connections !== undefined && d.connections !== null && isFinite(connNum) && connNum >= 0) ? String(connNum) : "Unavailable" },
+                    { label: "Interfaces", value: ifaces.length > 0 ? ifaces.join(", ") : "Unavailable" },
+                    { label: "Protocols", value: protos.length > 0 ? protos.join(", ") : "Unavailable" }
+                  ];
+                }
 
                 width: tableRowsCol.width
-                  implicitHeight: Style.space(36)
-                  color: Util.alpha(root.fg, 0.03)
-                  radius: Math.max(0, Style.cornerRadius - Style.space(2))
-                  borderSpec: Border.flat(Util.alpha(root.fg, 0.07), Math.max(1, Style.space(1)))
+                implicitHeight: rowCol.implicitHeight
+                clip: true
+                color: rowDelegate.isExpanded
+                  ? Util.alpha(root.themeAccent, 0.08)
+                  : (rowSummaryMouse.containsMouse && rowDelegate.isLiveTab ? Util.alpha(root.fg, 0.06) : Util.alpha(root.fg, 0.03))
+                radius: Math.max(0, Style.cornerRadius - Style.space(2))
+                borderSpec: rowDelegate.isExpanded
+                  ? Border.flat(Util.alpha(root.themeAccent, 0.35), Math.max(1, Style.space(1)))
+                  : Border.flat(Util.alpha(root.fg, 0.07), Math.max(1, Style.space(1)))
+
+                Behavior on color {
+                  ColorAnimation { duration: Style.duration(120) }
+                }
+
+                Column {
+                  id: rowCol
+                  width: parent.width
 
                   Item {
-                    anchors.fill: parent
-                    anchors.leftMargin: Style.space(8)
-                    anchors.rightMargin: Style.space(8)
+                    id: rowSummaryItem
+                    width: parent.width
+                    height: Style.space(36)
 
-                    BorderSurface {
-                      id: rowIconBadge
-                      anchors.left: parent.left
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: Style.space(24)
-                      height: Style.space(24)
-                      radius: Math.min(Style.cornerRadius, Style.space(6))
-                      color: rowDelegate.isTodayRow
-                        ? Util.alpha(root.themeAccent, 0.16)
-                        : Util.alpha(root.fg, 0.06)
-                      borderSpec: Border.flat(
-                        rowDelegate.isTodayRow
-                          ? Util.alpha(root.themeAccent, 0.35)
-                          : Util.alpha(root.fg, 0.10),
-                        Math.max(1, Style.space(1))
-                      )
-
-                      Text {
-                        anchors.centerIn: parent
-                        textFormat: Text.PlainText
-                        text: rowDelegate.isHistoryTab
-                          ? Model.dateIconGlyph()
-                          : Model.appIconGlyph(rowDelegate.modelData.name)
-                        color: rowDelegate.isTodayRow ? root.themeAccent : root.fg
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                      }
+                    MouseArea {
+                      id: rowSummaryMouse
+                      anchors.fill: parent
+                      enabled: rowDelegate.isLiveTab
+                      hoverEnabled: rowDelegate.isLiveTab
+                      cursorShape: rowDelegate.isLiveTab ? Qt.PointingHandCursor : Qt.ArrowCursor
+                      onClicked: root.toggleLiveAppSelection(rowDelegate.modelData)
                     }
 
-                    Text {
-                      id: rowName
-                      textFormat: Text.PlainText
-                      anchors.left: rowIconBadge.right
+                    Item {
+                      anchors.fill: parent
                       anchors.leftMargin: Style.space(8)
-                      anchors.right: rowUpCol.left
                       anchors.rightMargin: Style.space(8)
-                      anchors.verticalCenter: parent.verticalCenter
-                      text: rowDelegate.isHistoryTab
-                        ? Model.formatDate(rowDelegate.modelData.date, rowDelegate.modelData.is_today)
-                        : String(rowDelegate.modelData.name || "")
-                      color: root.fg
-                      font.family: root.fontFamily
-                      font.pixelSize: Style.font.body
-                      font.bold: rowDelegate.isTodayRow
-                      elide: Text.ElideRight
-                    }
 
-                    Item {
-                      id: rowUpCol
-                      anchors.right: rowDownCol.left
-                      anchors.rightMargin: Style.space(10)
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: Style.space(82)
-                      height: parent.height
+                      BorderSurface {
+                        id: rowIconBadge
+                        anchors.left: parent.left
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Style.space(24)
+                        height: Style.space(24)
+                        radius: Math.min(Style.cornerRadius, Style.space(6))
+                        color: rowDelegate.isTodayRow
+                          ? Util.alpha(root.themeAccent, 0.16)
+                          : Util.alpha(root.fg, 0.06)
+                        borderSpec: Border.flat(
+                          rowDelegate.isTodayRow
+                            ? Util.alpha(root.themeAccent, 0.35)
+                            : Util.alpha(root.fg, 0.10),
+                          Math.max(1, Style.space(1))
+                        )
 
-                      Text {
-                        textFormat: Text.PlainText
+                        Text {
+                          anchors.centerIn: parent
+                          textFormat: Text.PlainText
+                          text: rowDelegate.isHistoryTab
+                            ? Model.dateIconGlyph()
+                            : Model.appIconGlyph(rowDelegate.modelData.name)
+                          color: rowDelegate.isTodayRow ? root.themeAccent : root.fg
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                        }
+                      }
+
+                      Item {
+                        id: rowTitleArea
+                        anchors.left: rowIconBadge.right
+                        anchors.leftMargin: Style.space(8)
+                        anchors.right: rowUpCol.left
+                        anchors.rightMargin: Style.space(8)
+                        anchors.verticalCenter: parent.verticalCenter
+                        height: parent.height
+
+                        BorderSurface {
+                          id: endedBadge
+                          visible: rowDelegate.isEnded
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          implicitWidth: endedLabel.implicitWidth + Style.space(10)
+                          implicitHeight: endedLabel.implicitHeight + Style.space(4)
+                          radius: Math.min(Style.cornerRadius, Style.space(6))
+                          color: Util.alpha(root.dimFg, 0.14)
+                          borderSpec: Border.flat(Util.alpha(root.dimFg, 0.30), Math.max(1, Style.space(1)))
+
+                          Text {
+                            id: endedLabel
+                            anchors.centerIn: parent
+                            textFormat: Text.PlainText
+                            text: "Ended"
+                            color: root.dimFg
+                            font.family: root.fontFamily
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                          }
+                        }
+
+                        Text {
+                          id: rowName
+                          textFormat: Text.PlainText
+                          anchors.left: parent.left
+                          anchors.right: endedBadge.visible ? endedBadge.left : parent.right
+                          anchors.rightMargin: endedBadge.visible ? Style.space(6) : 0
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: rowDelegate.isHistoryTab
+                            ? Model.formatDate(rowDelegate.modelData.date, rowDelegate.modelData.is_today)
+                            : rowDelegate.appName
+                          color: rowDelegate.isEnded ? root.dimFg : root.fg
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.body
+                          font.bold: rowDelegate.isTodayRow
+                          elide: Text.ElideRight
+                        }
+                      }
+
+                      Item {
+                        id: rowUpCol
+                        anchors.right: rowDownCol.left
+                        anchors.rightMargin: Style.space(10)
+                        anchors.verticalCenter: parent.verticalCenter
+                        width: Style.space(82)
+                        height: parent.height
+
+                        Text {
+                          textFormat: Text.PlainText
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "↑ " + (rowDelegate.isLiveTab
+                            ? Model.formatSpeed(rowDelegate.isEnded ? 0 : rowDelegate.detailData.up_bps)
+                            : Model.formatBytes(rowDelegate.modelData.up))
+                          color: rowDelegate.isEnded ? root.dimFg : root.upAccent
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                        }
+                      }
+
+                      Item {
+                        id: rowDownCol
                         anchors.right: parent.right
                         anchors.verticalCenter: parent.verticalCenter
-                        text: "↑ " + (rowDelegate.isLiveTab
-                          ? Model.formatSpeed(rowDelegate.modelData.up_bps)
-                          : Model.formatBytes(rowDelegate.modelData.up))
-                        color: root.upAccent
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
+                        width: Style.space(82)
+                        height: parent.height
+
+                        Text {
+                          textFormat: Text.PlainText
+                          anchors.right: parent.right
+                          anchors.verticalCenter: parent.verticalCenter
+                          text: "↓ " + (rowDelegate.isLiveTab
+                            ? Model.formatSpeed(rowDelegate.isEnded ? 0 : rowDelegate.detailData.down_bps)
+                            : Model.formatBytes(rowDelegate.modelData.down))
+                          color: rowDelegate.isEnded ? root.dimFg : root.downAccent
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.bodySmall
+                          font.bold: true
+                        }
                       }
                     }
+                  }
 
-                    Item {
-                      id: rowDownCol
+                  Item {
+                    id: detailsBox
+                    visible: rowDelegate.isExpanded
+                    width: parent.width
+                    implicitHeight: rowDelegate.isExpanded ? (detailsCol.implicitHeight + Style.space(16)) : 0
+
+                    MouseArea {
+                      id: detailsAbsorbMouse
+                      z: 0
+                      anchors.fill: parent
+                      acceptedButtons: Qt.LeftButton | Qt.RightButton
+                    }
+
+                    Rectangle {
+                      z: 1
+                      anchors.left: parent.left
                       anchors.right: parent.right
-                      anchors.verticalCenter: parent.verticalCenter
-                      width: Style.space(82)
-                      height: parent.height
+                      anchors.top: parent.top
+                      anchors.leftMargin: Style.space(8)
+                      anchors.rightMargin: Style.space(8)
+                      height: 1
+                      color: Util.alpha(root.fg, 0.08)
+                    }
 
-                      Text {
-                        textFormat: Text.PlainText
-                        anchors.right: parent.right
-                        anchors.verticalCenter: parent.verticalCenter
-                        text: "↓ " + (rowDelegate.isLiveTab
-                          ? Model.formatSpeed(rowDelegate.modelData.down_bps)
-                          : Model.formatBytes(rowDelegate.modelData.down))
-                        color: root.downAccent
-                        font.family: root.fontFamily
-                        font.pixelSize: Style.font.bodySmall
-                        font.bold: true
+                    Column {
+                      id: detailsCol
+                      z: 1
+                      anchors.left: parent.left
+                      anchors.right: parent.right
+                      anchors.top: parent.top
+                      anchors.margins: Style.space(8)
+                      spacing: Style.space(8)
+
+                      Column {
+                        width: parent.width
+                        spacing: Style.space(4)
+
+                        Text {
+                          textFormat: Text.PlainText
+                          text: "Executable"
+                          color: root.dimFg
+                          font.family: root.fontFamily
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+
+                        BorderSurface {
+                          id: exeBox
+                          width: parent.width
+                          implicitHeight: exeRow.implicitHeight + Style.space(10)
+                          color: Util.alpha(Commons.Color.background, 0.55)
+                          radius: Math.max(0, Style.cornerRadius - Style.space(2))
+                          borderSpec: Border.flat(Util.alpha(root.fg, 0.12), Math.max(1, Style.space(1)))
+
+                          Row {
+                            id: exeRow
+                            anchors.fill: parent
+                            anchors.margins: Style.space(5)
+                            spacing: Style.space(6)
+
+                            TextEdit {
+                              id: exeEdit
+                              visible: rowDelegate.exePath.length > 0
+                              textFormat: TextEdit.PlainText
+                              readOnly: true
+                              selectByMouse: true
+                              width: Math.max(80, exeRow.width - (exeCopyBtn.visible ? (exeCopyBtn.width + exeRow.spacing) : 0))
+                              wrapMode: TextEdit.WrapAnywhere
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.caption
+                              color: root.fg
+                              text: rowDelegate.exePath
+                            }
+
+                            Text {
+                              visible: rowDelegate.exePath.length === 0
+                              textFormat: Text.PlainText
+                              width: exeRow.width
+                              text: "Unavailable"
+                              color: root.dimFg
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.caption
+                            }
+
+                            CopyButton {
+                              id: exeCopyBtn
+                              visible: rowDelegate.exePath.length > 0
+                              copySource: exeEdit
+                              fgColor: root.fg
+                              copiedColor: root.themeAccent
+                              fontFamily: root.fontFamily
+                              copyFn: root.copyToClipboard
+                            }
+                          }
+                        }
+                      }
+
+                      Grid {
+                        id: detailsGrid
+                        width: parent.width
+                        columns: 2
+                        columnSpacing: Style.space(8)
+                        rowSpacing: Style.space(6)
+
+                        Repeater {
+                          model: rowDelegate.detailFields
+
+                          delegate: Column {
+                            id: detailCell
+                            required property var modelData
+                            width: Math.floor((detailsGrid.width - detailsGrid.columnSpacing) / 2)
+                            spacing: Style.space(1)
+
+                            Text {
+                              textFormat: Text.PlainText
+                              text: detailCell.modelData.label
+                              color: root.dimFg
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.caption
+                              font.bold: true
+                            }
+
+                            Text {
+                              width: parent.width
+                              textFormat: Text.PlainText
+                              text: detailCell.modelData.value
+                              color: detailCell.modelData.value === "Unavailable" ? root.dimFg : root.fg
+                              font.family: root.fontFamily
+                              font.pixelSize: Style.font.caption
+                              elide: Text.ElideRight
+                            }
+                          }
+                        }
                       }
                     }
                   }
                 }
+              }
               }
             }
           }

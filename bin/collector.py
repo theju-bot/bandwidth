@@ -42,6 +42,7 @@ MAX_MIGRATION_ENTRIES = 1024
 MAX_STDOUT_LINE_BYTES = 65536
 MAX_TICK_LINES = 10000
 MAX_PORT_MAPPINGS = 20000
+MAX_PROC_FIELD_LEN = 256
 LEGACY_OVERSIZED_WARNING = (
     "Legacy history could not be imported because legacy stats.json exceeds the "
     "1 MiB recovery size limit; existing state and legacy files were preserved."
@@ -1267,10 +1268,252 @@ def sanitize_state(data, require_date: bool = False):
                 raise ValueError("Invalid entry in state 'current_rates'")
             u_val = _coerce_nonneg_int(rec.get("up", 0), f"current_rates[{app_name}].up")
             d_val = _coerce_nonneg_int(rec.get("down", 0), f"current_rates[{app_name}].down")
-            cleaned_rates[app_name] = {"up": u_val, "down": d_val}
+            entry = {"up": u_val, "down": d_val}
+            if "exe" in rec:
+                entry["exe"] = _sanitize_proc_text(rec.get("exe", ""))
+            if "pid" in rec:
+                pid_val = rec.get("pid")
+                if isinstance(pid_val, int) and not isinstance(pid_val, bool) and pid_val >= 0:
+                    entry["pid"] = pid_val
+                else:
+                    entry["pid"] = None
+            if "pid_count" in rec:
+                entry["pid_count"] = _coerce_nonneg_int(rec.get("pid_count", 0), f"current_rates[{app_name}].pid_count")
+            if "user" in rec:
+                entry["user"] = _sanitize_proc_text(rec.get("user", ""))
+            if "unit" in rec:
+                entry["unit"] = _sanitize_proc_text(rec.get("unit", ""))
+            if "connections" in rec:
+                entry["connections"] = _coerce_nonneg_int(rec.get("connections", 0), f"current_rates[{app_name}].connections")
+            if "interfaces" in rec and isinstance(rec.get("interfaces"), list):
+                entry["interfaces"] = sorted({
+                    s for s in (_sanitize_proc_text(x, 64) for x in rec["interfaces"]) if s
+                })
+            if "protocols" in rec and isinstance(rec.get("protocols"), list):
+                entry["protocols"] = sorted({
+                    s.upper() for s in (_sanitize_proc_text(x, 32) for x in rec["protocols"]) if s
+                })
+            cleaned_rates[app_name] = entry
         data["current_rates"] = cleaned_rates
 
     return data
+
+
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
+_FLATPAK_SCOPE_RE = re.compile(r"^(?:app-)?flatpak-([A-Za-z0-9_.-]+)-\d+\.scope$")
+
+
+def _sanitize_proc_text(val, max_len: int = MAX_PROC_FIELD_LEN) -> str:
+    """Strip ASCII control characters and bound length for untrusted /proc strings."""
+    if not isinstance(val, str):
+        return ""
+    cleaned = _CONTROL_CHARS_RE.sub("", val).strip()
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len]
+    return cleaned
+
+
+def _parse_cgroup_unit(cgroup_text: str) -> str:
+    """Extract a sanitized systemd unit, Flatpak app ID, or scope from /proc/<pid>/cgroup."""
+    if not isinstance(cgroup_text, str) or not cgroup_text:
+        return ""
+    fallback_slice = ""
+    for line in cgroup_text.splitlines():
+        parts = line.split(":", 2)
+        if len(parts) != 3:
+            continue
+        cg_path = parts[2].strip()
+        if not cg_path:
+            continue
+        segments = [seg for seg in cg_path.split("/") if seg]
+        for seg in reversed(segments):
+            clean_seg = _sanitize_proc_text(seg)
+            if not clean_seg:
+                continue
+            m_fp = _FLATPAK_SCOPE_RE.match(clean_seg)
+            if m_fp:
+                return _sanitize_proc_text(m_fp.group(1))
+            if clean_seg.endswith((".service", ".scope")):
+                return clean_seg
+            if clean_seg.endswith(".slice") and not fallback_slice:
+                fallback_slice = clean_seg
+    return fallback_slice
+
+
+def _collect_proc_metadata(
+    app_names,
+    proc_root: str = "/proc",
+    stat_fn=os.stat,
+    readlink_fn=os.readlink,
+    pwuid_fn=pwd.getpwuid,
+) -> dict:
+    """Safely collect non-secret /proc/<pid> metadata (exe, pid, pid_count, user, unit) for active apps."""
+    names = [n for n in app_names if isinstance(n, str) and n and n != "<UNKNOWN>"]
+    result = {
+        n: {"pid": None, "pid_count": 0, "exe": "", "user": "", "unit": ""}
+        for n in names
+    }
+    if not names:
+        return result
+
+    comm_to_apps = {}
+    for app_name in names:
+        candidates = {app_name, app_name[:15]}
+        if app_name == "antigravity":
+            candidates.add("language_server")
+        for cand in candidates:
+            if cand:
+                comm_to_apps.setdefault(cand, []).append(app_name)
+
+    app_pids = {}
+    try:
+        with os.scandir(proc_root) as entries:
+            for entry in entries:
+                if not entry.name.isdigit():
+                    continue
+                pid = int(entry.name)
+                comm_path = os.path.join(proc_root, entry.name, "comm")
+                try:
+                    comm_fd = os.open(comm_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                    try:
+                        comm_raw = os.read(comm_fd, 64).decode("utf-8", errors="replace").rstrip("\r\n")
+                    finally:
+                        os.close(comm_fd)
+                except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                    continue
+                matched_apps = comm_to_apps.get(comm_raw)
+                if matched_apps:
+                    for app_name in matched_apps:
+                        app_pids.setdefault(app_name, []).append(pid)
+    except OSError:
+        return result
+
+    for app_name in names:
+        pids = sorted(app_pids.get(app_name, []))
+        if not pids:
+            continue
+        pid_count = len(pids)
+        chosen_pid = None
+        user_str = ""
+        exe_str = ""
+        unit_str = ""
+        saw_perm_error = False
+
+        for pid in pids:
+            proc_dir = os.path.join(proc_root, str(pid))
+            try:
+                st = stat_fn(proc_dir)
+            except PermissionError:
+                saw_perm_error = True
+                continue
+            except (FileNotFoundError, ProcessLookupError, OSError):
+                continue
+
+            chosen_pid = pid
+            uid = st.st_uid
+            try:
+                user_str = _sanitize_proc_text(pwuid_fn(uid).pw_name)
+            except (KeyError, TypeError, ValueError):
+                user_str = _sanitize_proc_text(str(uid))
+
+            try:
+                raw_exe = readlink_fn(os.path.join(proc_dir, "exe"))
+                if isinstance(raw_exe, str):
+                    if raw_exe.endswith(" (deleted)"):
+                        raw_exe = raw_exe[:-10]
+                    exe_str = _sanitize_proc_text(raw_exe)
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                exe_str = ""
+
+            try:
+                cg_fd = os.open(os.path.join(proc_dir, "cgroup"), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+                try:
+                    cg_raw = os.read(cg_fd, 4096).decode("utf-8", errors="replace")
+                finally:
+                    os.close(cg_fd)
+                unit_str = _parse_cgroup_unit(cg_raw)
+            except (FileNotFoundError, ProcessLookupError, PermissionError, OSError):
+                unit_str = ""
+            break
+
+        if chosen_pid is None and saw_perm_error:
+            chosen_pid = pids[0]
+
+        result[app_name] = {
+            "pid": chosen_pid,
+            "pid_count": pid_count if chosen_pid is not None else 0,
+            "exe": exe_str,
+            "user": user_str,
+            "unit": unit_str,
+        }
+
+    return result
+
+
+def _aggregate_tick_rates(tick_lines, port_to_app, proc_metadata_fn=_collect_proc_metadata) -> dict:
+    """Parse one tick's connection lines into per-app rates and safe process/connection metadata."""
+    current_tick_rates = {}
+    conn_meta = {}
+
+    def _record_conn(app_name: str, iface: str, proto: str):
+        meta = conn_meta.setdefault(app_name, {"connections": 0, "interfaces": set(), "protocols": set()})
+        meta["connections"] += 1
+        clean_iface = _sanitize_proc_text(iface, 64)
+        if clean_iface:
+            meta["interfaces"].add(clean_iface)
+        clean_proto = _sanitize_proc_text(proto, 32).upper()
+        if clean_proto:
+            meta["protocols"].add(clean_proto)
+
+    for l in tick_lines:
+        m = CONN_REGEX.match(l)
+        if not m:
+            continue
+        iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
+        raw_app_lower = raw_app.lower()
+
+        # Proxied traffic via local transparent proxy:
+        if raw_app_lower in PROXY_DAEMONS:
+            if iface == "lo" and is_local_address(rhost) and rport in port_to_app:
+                real_app = port_to_app[rport][0]
+                # Proxy received data from client port -> client's upload!
+                down_bytes = int(down_str)
+                if down_bytes > 0:
+                    rates = current_tick_rates.setdefault(real_app, {"up": 0, "down": 0})
+                    rates["up"] += down_bytes
+                    _record_conn(real_app, iface, proto)
+            continue
+
+        if raw_app == "<UNKNOWN>":
+            continue
+
+        up_bytes = int(up_str)
+        down_bytes = int(down_str)
+        if up_bytes <= 0 and down_bytes <= 0:
+            continue
+
+        app_name = normalize_app_name(raw_app)
+        # Skip local loopback IPC (e.g. localhost, 127.0.0.1)
+        if not is_local_address(rhost):
+            rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
+            rates["up"] += up_bytes
+            rates["down"] += down_bytes
+            _record_conn(app_name, iface, proto)
+
+    proc_meta = proc_metadata_fn(current_tick_rates.keys()) if current_tick_rates else {}
+    for app_name, rates in current_tick_rates.items():
+        cmeta = conn_meta.get(app_name, {"connections": 0, "interfaces": set(), "protocols": set()})
+        pmeta = proc_meta.get(app_name, {"pid": None, "pid_count": 0, "exe": "", "user": "", "unit": ""})
+        rates["connections"] = cmeta["connections"]
+        rates["interfaces"] = sorted(cmeta["interfaces"])
+        rates["protocols"] = sorted(cmeta["protocols"])
+        rates["pid"] = pmeta["pid"]
+        rates["pid_count"] = pmeta["pid_count"]
+        rates["exe"] = pmeta["exe"]
+        rates["user"] = pmeta["user"]
+        rates["unit"] = pmeta["unit"]
+
+    return current_tick_rates
 
 
 CONN_REGEX = re.compile(
@@ -2186,47 +2429,8 @@ def run_daemon():
                                         port_to_app.pop(next(iter(port_to_app)))
                                 port_to_app[lport] = (normalize_app_name(raw_app), now)
 
-                        # Pass 2: attribute bandwidth
-                        current_tick_rates = {}
-                        for l in tick_lines:
-                            m = CONN_REGEX.match(l)
-                            if not m:
-                                continue
-                            iface, lport, rhost, rport, proto, up_str, down_str, raw_app = m.groups()
-                            raw_app_lower = raw_app.lower()
-
-                            # Proxied traffic via local transparent proxy:
-                            if raw_app_lower in PROXY_DAEMONS:
-                                if iface == "lo" and is_local_address(rhost) and rport in port_to_app:
-                                    real_app = port_to_app[rport][0]
-                                    # Proxy received data from client port -> client's upload!
-                                    down_bytes = int(down_str)
-                                    if down_bytes > 0:
-                                        rates = current_tick_rates.setdefault(real_app, {"up": 0, "down": 0})
-                                        rates["up"] += down_bytes
-                                continue
-
-                            if raw_app == "<UNKNOWN>":
-                                continue
-
-                            up_bytes = int(up_str)
-                            down_bytes = int(down_str)
-                            if up_bytes <= 0 and down_bytes <= 0:
-                                continue
-
-                            app_name = normalize_app_name(raw_app)
-                            if iface == "lo":
-                                # Skip local loopback IPC (e.g. localhost, 127.0.0.1)
-                                if not is_local_address(rhost):
-                                    rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
-                                    rates["up"] += up_bytes
-                                    rates["down"] += down_bytes
-                            else:
-                                # Physical interface direct traffic
-                                if not is_local_address(rhost):
-                                    rates = current_tick_rates.setdefault(app_name, {"up": 0, "down": 0})
-                                    rates["up"] += up_bytes
-                                    rates["down"] += down_bytes
+                        # Pass 2: attribute bandwidth and enrich with connection & /proc metadata
+                        current_tick_rates = _aggregate_tick_rates(tick_lines, port_to_app)
 
                         # Prune client port map entries older than 60s
                         for p in list(port_to_app.keys()):
@@ -2433,18 +2637,33 @@ def build_status_payload(
     current_down_bps = safe_state.get("current_down_bps", 0) if is_fresh else 0
     rates_dict = safe_state.get("current_rates", {}) if is_fresh else {}
 
-    # Build active current apps list with speed in Bps
+    # Build active current apps list with speed in Bps and safe process/connection metadata
     current_apps = []
     for name, r in rates_dict.items():
         u = r.get("up", 0)
         d = r.get("down", 0)
         tot = u + d
         if tot > 0:
+            pid_val = r.get("pid", None)
+            if isinstance(pid_val, bool) or not isinstance(pid_val, int) or pid_val < 0:
+                pid_val = None
             current_apps.append({
                 "name": name,
                 "up_bps": u,
                 "down_bps": d,
                 "total_bps": tot,
+                "exe": _sanitize_proc_text(r.get("exe", "")),
+                "pid": pid_val,
+                "pid_count": int(r.get("pid_count", 0) or 0),
+                "user": _sanitize_proc_text(r.get("user", "")),
+                "unit": _sanitize_proc_text(r.get("unit", "")),
+                "connections": int(r.get("connections", 0) or 0),
+                "interfaces": sorted({
+                    s for s in (_sanitize_proc_text(x, 64) for x in (r.get("interfaces") or [])) if s
+                }),
+                "protocols": sorted({
+                    s.upper() for s in (_sanitize_proc_text(x, 32) for x in (r.get("protocols") or [])) if s
+                }),
             })
     current_apps.sort(key=lambda x: x["total_bps"], reverse=True)
 
@@ -3882,6 +4101,175 @@ def run_self_check():
         assert short_proc.stdout.read() == b""
         _reap_process(short_proc, wait_for_exit=True)
         assert short_proc.returncode == 7
+
+        # Test _sanitize_proc_text control-char stripping, length bounding, and markup-shaped strings
+        assert _sanitize_proc_text("hello\x00world\x1b[31m\n\r\t\x7f!") == "helloworld[31m!"
+        assert len(_sanitize_proc_text("a" * 500)) == MAX_PROC_FIELD_LEN
+        assert _sanitize_proc_text("<img src=x onerror=alert(1)>\x07") == "<img src=x onerror=alert(1)>"
+        assert _sanitize_proc_text(None) == ""
+
+        # Test _parse_cgroup_unit for systemd scopes, services, Flatpak scopes, and control chars
+        assert (
+            _parse_cgroup_unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-antigravity-196266.scope\n")
+            == "app-antigravity-196266.scope"
+        )
+        assert _parse_cgroup_unit("0::/system.slice/NetworkManager.service\n") == "NetworkManager.service"
+        assert (
+            _parse_cgroup_unit("0::/user.slice/user-1000.slice/user@1000.service/app.slice/app-flatpak-org.mozilla.firefox-12345.scope\n")
+            == "org.mozilla.firefox"
+        )
+        assert _parse_cgroup_unit("0::/user.slice/bad\x00unit\x1f.service\n") == "badunit.service"
+        assert _parse_cgroup_unit("") == ""
+
+        # Test _collect_proc_metadata with mocked /proc, stat, readlink, and pwuid
+        fake_proc = tmp_path / "fake_proc"
+        (fake_proc / "101").mkdir(parents=True)
+        (fake_proc / "101" / "comm").write_text("language_server\n", encoding="utf-8")
+        (fake_proc / "101" / "cgroup").write_text(
+            "0::/user.slice/user-1000.slice/app.slice/app-antigravity-101.scope\n",
+            encoding="utf-8",
+        )
+        (fake_proc / "101" / "cmdline").write_text("antigravity\x00--token=SECRET_SHOULD_NOT_LEAK\x00", encoding="utf-8")
+
+        (fake_proc / "202").mkdir(parents=True)
+        (fake_proc / "202" / "comm").write_text("language_server\n", encoding="utf-8")
+
+        (fake_proc / "303").mkdir(parents=True)
+        (fake_proc / "303" / "comm").write_text("zen-bin\n", encoding="utf-8")
+        (fake_proc / "303" / "cgroup").write_text(
+            "0::/user.slice/user-1000.slice/app.slice/app-flatpak-app.zen_browser.zen-303.scope\n",
+            encoding="utf-8",
+        )
+
+        (fake_proc / "404").mkdir(parents=True)
+        (fake_proc / "404" / "comm").write_text("vanished\n", encoding="utf-8")
+
+        (fake_proc / "505").mkdir(parents=True)
+        (fake_proc / "505" / "comm").write_text("locked\n", encoding="utf-8")
+
+        class _FakeStat:
+            def __init__(self, uid):
+                self.st_uid = uid
+
+        class _FakePw:
+            def __init__(self, name):
+                self.pw_name = name
+
+        def _fake_stat(p):
+            pid_str = Path(p).name
+            if pid_str in ("101", "202"):
+                return _FakeStat(1000)
+            if pid_str == "303":
+                return _FakeStat(2000)
+            if pid_str == "404":
+                raise ProcessLookupError("process exited")
+            if pid_str == "505":
+                raise PermissionError("permission denied")
+            raise FileNotFoundError(p)
+
+        def _fake_readlink(p):
+            pid_str = Path(p).parent.name
+            if pid_str == "101":
+                return "/opt/antigravity/language_server (deleted)"
+            if pid_str == "303":
+                return "/usr/bin/zen\x00<script>alert(1)</script>"
+            raise OSError("unreadable")
+
+        def _fake_pwuid(uid):
+            if uid == 1000:
+                return _FakePw("alice\x07")
+            raise KeyError(uid)
+
+        meta = _collect_proc_metadata(
+            ["antigravity", "zen-bin", "vanished", "locked", "absent"],
+            proc_root=str(fake_proc),
+            stat_fn=_fake_stat,
+            readlink_fn=_fake_readlink,
+            pwuid_fn=_fake_pwuid,
+        )
+        assert meta["antigravity"] == {
+            "pid": 101,
+            "pid_count": 2,
+            "exe": "/opt/antigravity/language_server",
+            "user": "alice",
+            "unit": "app-antigravity-101.scope",
+        }
+        assert meta["zen-bin"] == {
+            "pid": 303,
+            "pid_count": 1,
+            "exe": "/usr/bin/zen<script>alert(1)</script>",
+            "user": "2000",
+            "unit": "app.zen_browser.zen",
+        }
+        assert meta["vanished"] == {"pid": None, "pid_count": 0, "exe": "", "user": "", "unit": ""}
+        assert meta["locked"] == {"pid": 505, "pid_count": 1, "exe": "", "user": "", "unit": ""}
+        assert meta["absent"] == {"pid": None, "pid_count": 0, "exe": "", "user": "", "unit": ""}
+        assert "SECRET_SHOULD_NOT_LEAK" not in json.dumps(meta)
+
+        # Test _aggregate_tick_rates + sanitize_state + build_status_payload
+        tick_sample = [
+            'connection: <1> <wlan0>:51000 => 142.251.155.4:443 (tcp) up/down Bps: 100/500 process: "zen-bin"',
+            'connection: <1> <eth0>:51001 => 1.1.1.1:53 (udp) up/down Bps: 50/250 process: "zen-bin"',
+            'connection: <1> <lo>:443 => 127.0.0.1:41567 (tcp) up/down Bps: 0/300 process: "v2raya_core"',
+        ]
+        agg = _aggregate_tick_rates(
+            tick_sample,
+            {"41567": ("antigravity", time.time())},
+            proc_metadata_fn=lambda names: {
+                n: meta.get(n, {"pid": None, "pid_count": 0, "exe": "", "user": "", "unit": ""})
+                for n in names
+            },
+        )
+        assert agg["zen-bin"]["up"] == 150 and agg["zen-bin"]["down"] == 750
+        assert agg["zen-bin"]["connections"] == 2
+        assert agg["zen-bin"]["interfaces"] == ["eth0", "wlan0"]
+        assert agg["zen-bin"]["protocols"] == ["TCP", "UDP"]
+        assert agg["antigravity"]["up"] == 300 and agg["antigravity"]["down"] == 0
+        assert agg["antigravity"]["connections"] == 1
+        assert agg["antigravity"]["interfaces"] == ["lo"]
+        assert agg["antigravity"]["protocols"] == ["TCP"]
+
+        now_ts = time.time()
+        payload = build_status_payload(
+            {
+                "date": get_today_str(),
+                "today_down": 750,
+                "today_up": 450,
+                "apps": {"zen-bin": {"down": 750, "up": 150}, "antigravity": {"down": 0, "up": 300}},
+                "history": {},
+                "current_up_bps": 450,
+                "current_down_bps": 750,
+                "current_rates": {
+                    **agg,
+                    "legacy-app": {"up": 10, "down": 20},
+                },
+                "last_tick_time": now_ts,
+            },
+            now=now_ts,
+        )
+        by_name = {item["name"]: item for item in payload["current_apps"]}
+        assert by_name["zen-bin"]["pid"] == 303
+        assert by_name["zen-bin"]["pid_count"] == 1
+        assert by_name["zen-bin"]["exe"] == "/usr/bin/zen<script>alert(1)</script>"
+        assert by_name["zen-bin"]["user"] == "2000"
+        assert by_name["zen-bin"]["unit"] == "app.zen_browser.zen"
+        assert by_name["zen-bin"]["connections"] == 2
+        assert by_name["zen-bin"]["interfaces"] == ["eth0", "wlan0"]
+        assert by_name["zen-bin"]["protocols"] == ["TCP", "UDP"]
+        assert by_name["legacy-app"] == {
+            "name": "legacy-app",
+            "up_bps": 10,
+            "down_bps": 20,
+            "total_bps": 30,
+            "exe": "",
+            "pid": None,
+            "pid_count": 0,
+            "user": "",
+            "unit": "",
+            "connections": 0,
+            "interfaces": [],
+            "protocols": [],
+        }
 
     print("All collector self-checks passed successfully.")
 

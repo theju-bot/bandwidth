@@ -57,11 +57,11 @@ sudo pacman -S bandwhich
 `bandwhich` requires packet capture permissions to inspect socket traffic without running as root, and allows anyone who can execute it to observe host network traffic. Clear any existing ACLs and restrict execution of the validated system binary (`/usr/bin/bandwhich`) to a dedicated `bandwhich` group containing only the intended users before granting capabilities (per [upstream bandwhich install notes](https://github.com/imsnif/bandwhich#linux)):
 
 ```bash
-sudo setfacl -b /usr/bin/bandwhich
-sudo groupadd -f bandwhich
-sudo usermod -aG bandwhich $USER
-sudo chown root:bandwhich /usr/bin/bandwhich
-sudo chmod 750 /usr/bin/bandwhich
+sudo setfacl -b /usr/bin/bandwhich && \
+sudo groupadd -f bandwhich && \
+sudo usermod -aG bandwhich $USER && \
+sudo chown root:bandwhich /usr/bin/bandwhich && \
+sudo chmod 750 /usr/bin/bandwhich && \
 sudo setcap 'cap_sys_ptrace,cap_dac_read_search,cap_net_raw,cap_net_admin+ep' /usr/bin/bandwhich
 ```
 
